@@ -171,6 +171,9 @@ Focus only on the current node task. Use upstream node results as context, but d
 Return the result for this node clearly and concisely. Do not describe the workflow mechanics unless the task asks for it.
 `;
 
+export const DEFAULT_ZH_REASONING_GUIDELINES =
+  '请始终使用简体中文进行思考过程（reasoning/thinking）和最终回复，除非用户明确要求使用其他语言。'
+
 /**
  * Get the complete system prompt with format guidelines
  * @param customPrompt - Optional custom system prompt to prepend
@@ -188,6 +191,10 @@ export function getSystemPrompt(
 
   if (options?.source === 'workflow') {
     parts.push(WORKFLOW_NODE_SYSTEM_CONTEXT.trim());
+  }
+
+  if (options?.outputLanguage !== 'en') {
+    parts.push(DEFAULT_ZH_REASONING_GUIDELINES);
   }
 
   const mcpGuidance = studioMcpUsageGuidelines(options?.mcpCapabilities);

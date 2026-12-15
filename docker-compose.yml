@@ -5,6 +5,9 @@ services:
       dockerfile: Dockerfile
     image: ${WEBUI_IMAGE:-hermes-web-ui-local:latest}
     container_name: ${WEBUI_CONTAINER_NAME:-hermes-webui}
+    # On Apple Silicon / ARM64 hosts, set WEBUI_PLATFORM=linux/arm64 if pulling a multi-arch image
+    # or leave unset to use the host's native architecture.
+    platform: ${WEBUI_PLATFORM:-}
     ports:
       - "${PORT:-6060}:${PORT:-6060}"
       - "${PREVIEW_FRONTEND_PORT:-8651}:8651"
@@ -12,6 +15,7 @@ services:
     volumes:
       - ${HERMES_DATA_DIR:-./hermes_data}:/home/agent/.hermes
       - ${HERMES_DATA_DIR:-./hermes_data}/hermes-web-ui:/home/agent/.hermes-web-ui
+      - ${HERMES_DATA_DIR:-./hermes_data}/lazy-packages:/opt/data/lazy-packages
     environment:
       - PORT=${PORT:-6060}
       - HERMES_HOME=/home/agent/.hermes

@@ -857,21 +857,28 @@ def _log_worker_startup_context(profile: str | None) -> None:
     profile_name = profile or _worker_profile() or "default"
     try:
         cfg = _load_cfg()
-        enabled_toolsets = _load_enabled_toolsets()
-        discovered_mcp_tools = _discover_bridge_mcp_tools()
+        deep_discovery = str(os.environ.get("HERMES_BRIDGE_STARTUP_DISCOVERY", "") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        enabled_toolsets = _load_enabled_toolsets() if deep_discovery else None
+        discovered_mcp_tools = _discover_bridge_mcp_tools() if deep_discovery else []
         tool_names: list[str] = []
         tool_error: str | None = None
-        try:
-            from model_tools import get_tool_definitions
+        if deep_discovery:
+            try:
+                from model_tools import get_tool_definitions
 
-            tool_names = _tool_names_from_definitions(
-                get_tool_definitions(
-                    enabled_toolsets=enabled_toolsets,
-                    quiet_mode=True,
+                tool_names = _tool_names_from_definitions(
+                    get_tool_definitions(
+                        enabled_toolsets=enabled_toolsets,
+                        quiet_mode=True,
+                    )
                 )
-            )
-        except Exception as exc:
-            tool_error = str(exc)
+            except Exception as exc:
+                tool_error = str(exc)
 
         mcp_servers = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
         enabled_mcp_servers: list[str] = []

@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=nousresearch/hermes-agent:latest
+ARG BASE_IMAGE=nousresearch/hermes-agent:v0.21.6
 
 # ==========================================
 # Stage 1: Build stage
@@ -49,12 +49,13 @@ FROM ${BASE_IMAGE} AS production
 
 USER root
 
+# 安装运行时必需的系统工具（如 unzip）并清理 apt 缓存
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
 
-# 全局安装 Claude Code、Codex CLI 与 Lark CLI 并清理 npm 缓存
-RUN npm install -g --registry=https://registry.npmmirror.com --no-audit --no-fund @anthropic-ai/claude-code @openai/codex \
-    && claude --version \
-    && codex --version \
-    && npm cache clean --force
+# 运行时可通过 Web UI 或容器内 npm install -g 按需安装 Claude Code / Codex CLI（持久化在 /home/agent/.hermes-web-ui/coding-agent/npm）
 
 WORKDIR /app
 
@@ -63,6 +64,19 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/bin ./bin
+
+# 预装运行时按需 Python 依赖（如 edge-tts==7.2.7）到基础 venv，并预编译字节码，
+# 避免新容器冷启动时多进程并发联网编译安装及首次导入耗时过长。
+RUN if [ -x /opt/hermes/.venv/bin/python ]; then \
+      mkdir -p /opt/data/lazy-packages; \
+      UV_BIN="$(command -v uv || find /opt/hermes/tools /opt/hermes/bin -maxdepth 2 -name uv -type f 2>/dev/null | head -n 1)"; \
+      if [ -n "$UV_BIN" ]; then \
+        "$UV_BIN" pip install --python /opt/hermes/.venv/bin/python --no-cache edge-tts==7.2.7; \
+      elif [ -x /opt/hermes/.venv/bin/pip ]; then \
+        /opt/hermes/.venv/bin/pip install --no-cache-dir edge-tts==7.2.7; \
+      fi; \
+      /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/.venv /app/dist/server/agent-bridge/python >/dev/null 2>&1 || true; \
+    fi
 
 
 ENV NODE_ENV=production

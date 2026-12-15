@@ -260,6 +260,20 @@ class BridgeBroker(_broker.BridgeBroker):
         return super().handle(req)
 
 
+def _prewarm_worker_imports() -> None:
+    """Pre-import run_agent in the background so BridgeServer binds immediately."""
+    import threading
+
+    def _warm() -> None:
+        try:
+            _ensure_agent_imports()
+            import run_agent  # noqa: F401
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, name="hermes-bridge-prewarm", daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes AIAgent in-process bridge")
     parser.add_argument("--endpoint", default=os.environ.get("HERMES_AGENT_BRIDGE_ENDPOINT", DEFAULT_ENDPOINT))
@@ -273,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.worker_profile:
         _set_worker_profile_env(str(args.worker_profile or "default"))
         _log_worker_startup_context(str(args.worker_profile or "default"))
+        _prewarm_worker_imports()
         BridgeServer(args.endpoint).serve_forever()
     else:
         BridgeBroker(args.endpoint, args.agent_root, args.hermes_home).serve_forever()

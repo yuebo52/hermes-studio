@@ -91,4 +91,31 @@ print(json.dumps({"listed": listed["ok"], "reloaded": reloaded,
       calls: ['register', 'discover', 'loop', 'shutdown', 'discover'],
     })
   })
+
+  it('skips blocking MCP discovery during _log_worker_startup_context by default', () => {
+    const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+os.environ.pop("HERMES_BRIDGE_STARTUP_DISCOVERY", None)
+path = Path("packages/server/src/modules/hermes/services/bridge/python/hermes_bridge.py")
+spec = importlib.util.spec_from_file_location("hermes_bridge", path)
+bridge = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bridge
+spec.loader.exec_module(bridge)
+
+import bridge_runtime
+calls = []
+bridge_runtime._load_cfg = lambda: {"mcp_servers": {"ekko-studio-api": {"enabled": True}}}
+bridge_runtime._resolve_model = lambda cfg: "test-model"
+bridge_runtime._discover_bridge_mcp_tools = lambda: calls.append("discover") or []
+bridge_runtime._load_enabled_toolsets = lambda: calls.append("toolsets") or []
+bridge_runtime._log_worker_startup_context("default")
+print(json.dumps({"calls": calls}))
+`], { cwd: process.cwd(), encoding: 'utf-8', stdio: 'pipe' })
+    expect(JSON.parse(output)).toEqual({ calls: [] })
+  })
 })

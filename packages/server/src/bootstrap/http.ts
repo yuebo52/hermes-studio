@@ -261,23 +261,11 @@ function skillInjectionDisabled(): boolean {
   return envFlagEnabled('HERMES_WEB_UI_DISABLE_SKILL_INJECTION')
 }
 
-async function startRuntimeServicesBeforeListen(hermesAvailable: boolean): Promise<void> {
+async function startAgentBridge(hermesAvailable: boolean): Promise<void> {
   if (!hermesAvailable) {
-    console.log('[bootstrap] Hermes Agent unavailable; skipping profile gateways and agent bridge')
+    console.log('[bootstrap] Hermes Agent unavailable; skipping agent bridge')
     return
   }
-  if (gatewayAutostartDisabled()) {
-    console.log('[bootstrap] profile gateway check disabled by HERMES_WEB_UI_DISABLE_GATEWAY_AUTOSTART')
-  } else {
-    try {
-      await ensureProfileGatewaysRunning()
-      console.log('[bootstrap] profile gateways checked')
-    } catch (err) {
-      logger.warn(err, '[bootstrap] failed to ensure profile gateways')
-      console.warn('[bootstrap] failed to ensure profile gateways:', err instanceof Error ? err.message : err)
-    }
-  }
-
   if (shutdownRequested) return
   try {
     agentBridgeManager = await startAgentBridgeManager()
@@ -288,31 +276,24 @@ async function startRuntimeServicesBeforeListen(hermesAvailable: boolean): Promi
   }
 }
 
-async function startRuntimeServicesAfterListen(hermesAvailable: boolean): Promise<void> {
+function startProfileGatewaysInBackground(hermesAvailable: boolean): void {
   if (!hermesAvailable) {
-    console.log('[bootstrap] Hermes Agent unavailable; skipping profile gateways and agent bridge')
+    console.log('[bootstrap] Hermes Agent unavailable; skipping profile gateways')
     return
   }
+  if (shutdownRequested) return
   if (gatewayAutostartDisabled()) {
     console.log('[bootstrap] profile gateway check disabled by HERMES_WEB_UI_DISABLE_GATEWAY_AUTOSTART')
-  } else {
-    try {
-      await ensureProfileGatewaysRunning()
+    return
+  }
+  void ensureProfileGatewaysRunning()
+    .then(() => {
       console.log('[bootstrap] profile gateways checked')
-    } catch (err) {
+    })
+    .catch((err) => {
       logger.warn(err, '[bootstrap] failed to ensure profile gateways')
       console.warn('[bootstrap] failed to ensure profile gateways:', err instanceof Error ? err.message : err)
-    }
-  }
-
-  if (shutdownRequested) return
-  try {
-    agentBridgeManager = await startAgentBridgeManager()
-    console.log('[bootstrap] agent bridge started')
-  } catch (err) {
-    logger.warn(err, '[bootstrap] agent bridge failed to start')
-    console.warn('[bootstrap] agent bridge failed to start:', err instanceof Error ? err.message : err)
-  }
+    })
 }
 
 function startLanDiscovery(): void {
@@ -490,7 +471,7 @@ export async function bootstrap() {
 
   agentBridgeManager = getAgentBridgeManager()
   if (!isDesktopRuntime()) {
-    await startRuntimeServicesBeforeListen(hermesAgentAvailable)
+    await startAgentBridge(hermesAgentAvailable)
   }
   if (shutdownRequested) return
 
@@ -692,7 +673,7 @@ export async function bootstrap() {
   initializeOpenCodeFreeInBackground()
 
   if (isDesktopRuntime()) {
-    await startRuntimeServicesAfterListen(hermesAgentAvailable)
+    await startAgentBridge(hermesAgentAvailable)
   }
   if (shutdownRequested) return
 
@@ -714,6 +695,7 @@ export async function bootstrap() {
     additionalShutdownSteps,
   )
   startVersionCheck()
+  startProfileGatewaysInBackground(hermesAgentAvailable)
   console.log('[bootstrap] startup complete')
 }
 

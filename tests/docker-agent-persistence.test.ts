@@ -36,6 +36,14 @@ describe('Docker coding agent persistence', () => {
     expect(env.PATH.split(':')).toContain('/usr/local/bin')
   })
 
+  it('persists lazy-packages in compose and preinstalls edge-tts in Dockerfile', async () => {
+    const { dockerfile, service } = await dockerConfiguration()
+    const lazyMount = service.volumes.find((volume: string) => volume.endsWith(':/opt/data/lazy-packages'))
+    expect(lazyMount).toBeTruthy()
+    expect(dockerfile).toContain('edge-tts==7.2.7')
+    expect(dockerfile).toContain('compileall')
+  })
+
   it.skipIf(process.platform === 'win32')('can run and uninstall a global CLI from a fresh process after its original container files are removed', async () => {
     const { env: dockerEnv } = await dockerConfiguration()
     const root = await mkdtemp(join(tmpdir(), 'studio-docker-npm-'))

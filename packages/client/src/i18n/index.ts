@@ -27,11 +27,13 @@ function resolveLocale(saved: string | null): SupportedLocale {
   }
 
   for (const lang of navigator.languages) {
-    const resolved = normalize(lang)
-    if (resolved) return resolved
+    if (lang.toLowerCase().startsWith('zh')) {
+      const resolved = normalize(lang)
+      if (resolved) return resolved
+    }
   }
 
-  return 'en'
+  return 'zh'
 }
 
 function setHtmlLang(locale: SupportedLocale) {
