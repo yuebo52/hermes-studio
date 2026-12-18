@@ -97,16 +97,30 @@ def coerce_list(value):
     return value if isinstance(value, list) else []
 
 
-def read_manifest_list(plugin_path, *keys):
+def safe_load_yaml(source):
+    try:
+        from hermes_yaml import safe_load as hermes_safe_load
+        return hermes_safe_load(source)
+    except ModuleNotFoundError:
+        pass
     try:
         import yaml
+        return yaml.safe_load(source)
+    except ModuleNotFoundError:
+        pass
+    from ruamel.yaml import YAML
+    return YAML(typ="safe").load(source)
+
+
+def read_manifest_list(plugin_path, *keys):
+    try:
         plugin_dir = Path(plugin_path)
         manifest_file = plugin_dir / "plugin.yaml"
         if not manifest_file.exists():
             manifest_file = plugin_dir / "plugin.yml"
         if not manifest_file.exists():
             return []
-        data = yaml.safe_load(manifest_file.read_text(encoding="utf-8")) or {}
+        data = safe_load_yaml(manifest_file.read_text(encoding="utf-8")) or {}
         for key in keys:
             value = data.get(key)
             if isinstance(value, list):
@@ -128,11 +142,10 @@ def read_config_file(home):
     if not home:
         return {}
     try:
-        import yaml
         path = Path(home) / "config.yaml"
         if not path.exists():
             return {}
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return safe_load_yaml(path.read_text(encoding="utf-8")) or {}
     except Exception as exc:
         warnings.append(f"plugin config at {home}: {exc}")
         return {}

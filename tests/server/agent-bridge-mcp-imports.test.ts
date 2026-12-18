@@ -118,4 +118,101 @@ print(json.dumps({"calls": calls}))
 `], { cwd: process.cwd(), encoding: 'utf-8', stdio: 'pipe' })
     expect(JSON.parse(output)).toEqual({ calls: [] })
   })
+
+  it('reads and saves MCP config and runtime config without PyYAML', () => {
+    const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+# Simulate Hermes 0.21.6+ container where PyYAML is absent
+sys.modules["yaml"] = None
+
+path = Path("packages/server/src/modules/hermes/services/bridge/python/hermes_bridge.py")
+spec = importlib.util.spec_from_file_location("hermes_bridge", path)
+bridge = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bridge
+spec.loader.exec_module(bridge)
+
+import bridge_runtime
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    (home / "config.yaml").write_text("mcp_servers:\n  demo:\n    enabled: true\nterminal:\n  backend: local\n", encoding="utf-8")
+
+    # 1) hermes_yaml path
+    hermes_yaml = types.ModuleType("hermes_yaml")
+    hermes_yaml.safe_load = lambda src: json.loads(json.dumps({
+        "mcp_servers": {"demo": {"enabled": True}},
+        "terminal": {"backend": "local"},
+    }))
+    sys.modules["hermes_yaml"] = hermes_yaml
+
+    utils_mod = types.ModuleType("utils")
+    saved = {}
+    def fake_atomic_yaml_write(p, data, sort_keys=False):
+        saved["path"] = str(p)
+        saved["data"] = data
+    utils_mod.atomic_yaml_write = fake_atomic_yaml_write
+    sys.modules["utils"] = utils_mod
+
+    server = bridge.BridgeServer("tcp://127.0.0.1:0")
+    bridge_runtime._hermes_home = lambda: home
+    bridge_runtime._profile_home = lambda _p=None: home
+
+    import bridge_server as bs
+    bs._profile_home = lambda _p=None: home
+
+    mcp_cfg = server._read_mcp_config("default")
+    server._save_mcp_config({"mcp_servers": {"demo": {"enabled": False}}}, "default")
+
+    bridge_runtime._ensure_agent_imports = lambda: None
+    sys.modules["hermes_cli"] = None
+    sys.modules["hermes_cli.config"] = None
+    fallback_cfg = bridge_runtime._load_cfg("default")
+
+    os.environ["HERMES_HOME"] = str(home)
+    os.environ.pop("TERMINAL_ENV", None)
+    bridge_runtime._refresh_terminal_env()
+    term_env = os.environ.get("TERMINAL_ENV")
+
+    # 2) ruamel.yaml fallback path when both hermes_yaml and yaml are absent
+    sys.modules["hermes_yaml"] = None
+    ruamel = types.ModuleType("ruamel")
+    ruamel_yaml = types.ModuleType("ruamel.yaml")
+    class FakeYAML:
+        def __init__(self, typ=None):
+            self.typ = typ
+        def load(self, src):
+            return {"mcp_servers": {"ruamel_ok": {"enabled": True}}}
+    ruamel_yaml.YAML = FakeYAML
+    ruamel.yaml = ruamel_yaml
+    sys.modules["ruamel"] = ruamel
+    sys.modules["ruamel.yaml"] = ruamel_yaml
+
+    ruamel_cfg = server._read_mcp_config("default")
+
+    print(json.dumps({
+        "mcp_cfg": mcp_cfg,
+        "saved": saved,
+        "fallback_cfg": fallback_cfg,
+        "term_env": term_env,
+        "ruamel_cfg": ruamel_cfg,
+    }))
+`], { cwd: process.cwd(), encoding: 'utf-8', stdio: 'pipe' })
+    expect(JSON.parse(output)).toEqual({
+      mcp_cfg: { mcp_servers: { demo: { enabled: true } }, terminal: { backend: 'local' } },
+      saved: {
+        path: expect.stringContaining('config.yaml'),
+        data: { mcp_servers: { demo: { enabled: false } } },
+      },
+      fallback_cfg: { mcp_servers: { demo: { enabled: true } }, terminal: { backend: 'local' } },
+      term_env: 'local',
+      ruamel_cfg: { mcp_servers: { ruamel_ok: { enabled: true } } },
+    })
+  })
 })

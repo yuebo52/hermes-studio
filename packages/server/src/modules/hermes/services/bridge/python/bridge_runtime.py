@@ -526,6 +526,25 @@ def _apply_openrouter_attribution_override() -> None:
         pass
 
 
+def _safe_load_yaml(source: Any) -> Any:
+    """Parse YAML using Hermes's canonical loader, PyYAML, or ruamel.yaml."""
+    try:
+        from hermes_yaml import safe_load as hermes_safe_load
+
+        return hermes_safe_load(source)
+    except ModuleNotFoundError:
+        pass
+    try:
+        import yaml
+
+        return yaml.safe_load(source)
+    except ModuleNotFoundError:
+        pass
+    from ruamel.yaml import YAML
+
+    return YAML(typ="safe").load(source)
+
+
 def _load_cfg(profile: str | None = None) -> dict[str, Any]:
     _ensure_agent_imports()
     try:
@@ -535,12 +554,10 @@ def _load_cfg(profile: str | None = None) -> dict[str, Any]:
         return cfg if isinstance(cfg, dict) else {}
     except Exception:
         try:
-            import yaml
-
             path = _hermes_home() / "config.yaml"
             if not path.exists():
                 return {}
-            return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            return _safe_load_yaml(path.read_text(encoding="utf-8")) or {}
         except Exception:
             return {}
 
@@ -654,9 +671,8 @@ def _refresh_terminal_env() -> None:
     if not config_path.exists():
         return
     try:
-        import yaml
         with open(config_path, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
+            cfg = _safe_load_yaml(f) or {}
         terminal_cfg = cfg.get("terminal", {})
         if not isinstance(terminal_cfg, dict):
             return

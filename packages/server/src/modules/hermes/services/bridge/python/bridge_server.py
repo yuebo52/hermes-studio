@@ -23,6 +23,7 @@ from bridge_runtime import (
     _profile_home,
     _resolve_runtime,
     _restore_profile_env,
+    _safe_load_yaml,
     _start_parent_process_watchdog,
     _worker_profile,
 )
@@ -331,17 +332,15 @@ class BridgeServer:
 
     def _read_mcp_config(self, profile=None):
         """Read config.yaml for the given profile."""
-        import yaml
         config_path = _profile_home(profile) / "config.yaml"
         try:
             with open(config_path, encoding="utf-8") as f:
-                return yaml.safe_load(f) or {}
+                return _safe_load_yaml(f) or {}
         except Exception:
             return {}
 
     def _save_mcp_config(self, cfg, profile=None):
         """Save config.yaml for the given profile using atomic write."""
-        import yaml
         from utils import atomic_yaml_write
         config_path = _profile_home(profile) / "config.yaml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
