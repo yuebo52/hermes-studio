@@ -65,15 +65,15 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/bin ./bin
 
-# 预装运行时按需 Python 依赖（如 edge-tts==7.2.7）到基础 venv，并预编译字节码，
+# 预装运行时按需 Python 依赖（如 edge-tts==7.2.7、飞书 SDK lark-oapi==1.6.8）到基础 venv，并预编译字节码，
 # 避免新容器冷启动时多进程并发联网编译安装及首次导入耗时过长。
 RUN if [ -x /opt/hermes/.venv/bin/python ]; then \
       mkdir -p /opt/data/lazy-packages; \
       UV_BIN="$(command -v uv || find /opt/hermes/tools /opt/hermes/bin -maxdepth 2 -name uv -type f 2>/dev/null | head -n 1)"; \
       if [ -n "$UV_BIN" ]; then \
-        "$UV_BIN" pip install --python /opt/hermes/.venv/bin/python --no-cache edge-tts==7.2.7; \
+        "$UV_BIN" pip install --python /opt/hermes/.venv/bin/python --no-cache edge-tts==7.2.7 lark-oapi==1.6.8; \
       elif [ -x /opt/hermes/.venv/bin/pip ]; then \
-        /opt/hermes/.venv/bin/pip install --no-cache-dir edge-tts==7.2.7; \
+        /opt/hermes/.venv/bin/pip install --no-cache-dir edge-tts==7.2.7 lark-oapi==1.6.8; \
       fi; \
       /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/.venv /app/dist/server/agent-bridge/python >/dev/null 2>&1 || true; \
     fi
