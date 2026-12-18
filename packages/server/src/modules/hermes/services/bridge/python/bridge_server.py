@@ -418,7 +418,7 @@ class BridgeServer:
             "mcp_server_add":      lambda: self._mcp_server_add(req, profile, discover_mcp_tools),
             "mcp_server_update":   lambda: self._mcp_server_update(req, profile, _servers, _lock, _run_on_mcp_loop, discover_mcp_tools),
             "mcp_server_remove":   lambda: self._mcp_server_remove(req, profile, _servers, _lock, _run_on_mcp_loop),
-            "mcp_server_test":     lambda: self._mcp_server_test(req, _servers, _lock),
+            "mcp_server_test":     lambda: self._mcp_server_test(req, profile, _servers, _lock, register_mcp_servers),
             "mcp_tools_list":      lambda: self._mcp_tools_list(req, profile, _servers, _lock),
             "mcp_reload":          lambda: self._mcp_reload(req, profile, _servers, _lock, _run_on_mcp_loop, discover_mcp_tools, register_mcp_servers),
         }
@@ -619,15 +619,33 @@ class BridgeServer:
 
         return {"ok": True}
 
-    def _mcp_server_test(self, req: dict, _servers, _lock) -> dict[str, Any]:
+    def _mcp_server_test(self, req: dict, profile: str, _servers, _lock, register_mcp_servers=None) -> dict[str, Any]:
         name = str(req.get("name") or "").strip()
         if not name:
             return {"error": "name is required", "ok": False}
 
         with _lock:
             task = _servers.get(name)
+
+        if not task and register_mcp_servers is not None:
+            config = self._read_mcp_config(profile)
+            mcp_configs = config.get("mcp_servers", {}) or {} if config else {}
+            srv_cfg = mcp_configs.get(name)
+            if isinstance(srv_cfg, dict) and srv_cfg.get("enabled", True) is not False:
+                with _profile_env(profile):
+                    try:
+                        register_mcp_servers({name: srv_cfg})
+                    except Exception as e:
+                        return {"error": f"failed to connect server '{name}': {e}", "ok": False}
+                with _lock:
+                    task = _servers.get(name)
+
         if not task:
-            return {"error": f"server \'{name}\' is not connected", "ok": False}
+            return {"error": f"server '{name}' is not connected", "ok": False}
+
+        err = getattr(task, "_error", None)
+        if err and not getattr(task, "_tools", None):
+            return {"error": str(err), "ok": False}
 
         tool_names = []
         try:

@@ -1,5 +1,5 @@
 import {
-  cpSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -473,6 +473,19 @@ class EkkoBuiltinSkillSynchronizer {
   }
 }
 
+function copyDirectoryTree(sourceDirectory: string, targetDirectory: string): void {
+  mkdirSync(targetDirectory, { recursive: true })
+  for (const entry of readdirSync(sourceDirectory, { withFileTypes: true })) {
+    const sourcePath = join(sourceDirectory, entry.name)
+    const targetPath = join(targetDirectory, entry.name)
+    if (entry.isDirectory()) {
+      copyDirectoryTree(sourcePath, targetPath)
+    } else if (entry.isFile()) {
+      copyFileSync(sourcePath, targetPath)
+    }
+  }
+}
+
 function installBuiltinSkill(sourceDirectory: string, targetDirectory: string): string {
   const parentDirectory = resolve(targetDirectory, '..')
   const name = basename(targetDirectory)
@@ -480,12 +493,8 @@ function installBuiltinSkill(sourceDirectory: string, targetDirectory: string): 
   const previousDirectory = join(parentDirectory, `.${name}.${randomUUID()}.previous`)
 
   try {
-    cpSync(sourceDirectory, stagingDirectory, {
-      recursive: true,
-      force: false,
-      errorOnExist: true,
-      preserveTimestamps: true,
-    })
+    // Avoid fs.cpSync: Node 24's copyDir fails with EACCES on VirtioFS bind mounts.
+    copyDirectoryTree(sourceDirectory, stagingDirectory)
   } catch (error) {
     rmSync(stagingDirectory, { recursive: true, force: true })
     throw error

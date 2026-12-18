@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 describe('agent bridge MCP runtime imports', () => {
   it.each(['split', 'legacy'])('supports %s runtime management, cleanup and discovery', (layout) => {
     const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import contextlib
 import importlib.util
 import json
 import sys
@@ -94,6 +95,7 @@ print(json.dumps({"listed": listed["ok"], "reloaded": reloaded,
 
   it('skips blocking MCP discovery during _log_worker_startup_context by default', () => {
     const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import contextlib
 import importlib.util
 import json
 import os
@@ -121,6 +123,7 @@ print(json.dumps({"calls": calls}))
 
   it('reads and saves MCP config and runtime config without PyYAML', () => {
     const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import contextlib
 import importlib.util
 import json
 import os
@@ -214,5 +217,55 @@ with tempfile.TemporaryDirectory() as tmp:
       term_env: 'local',
       ruamel_cfg: { mcp_servers: { ruamel_ok: { enabled: true } } },
     })
+  })
+
+  it('connects a configured MCP server on demand when testing it', () => {
+    const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import contextlib
+import importlib.util
+import json
+import sys
+import threading
+import types
+from pathlib import Path
+
+path = Path("packages/server/src/modules/hermes/services/bridge/python/hermes_bridge.py")
+spec = importlib.util.spec_from_file_location("hermes_bridge", path)
+bridge = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bridge
+spec.loader.exec_module(bridge)
+
+for name in list(sys.modules):
+    if name == "tools" or name.startswith("tools."):
+        del sys.modules[name]
+tools = types.ModuleType("tools")
+tools.__path__ = []
+sys.modules["tools"] = tools
+core = types.ModuleType("tools.mcp_tool")
+core._servers = {}
+core._lock = threading.RLock()
+sys.modules[core.__name__] = core
+loop = types.ModuleType("tools.mcp_tool_loop")
+loop._run_on_mcp_loop = lambda fn, timeout: fn()
+sys.modules[loop.__name__] = loop
+discovery = types.ModuleType("tools.mcp_tool_discovery")
+discovery.discover_mcp_tools = lambda: []
+def register(cfgs):
+    for sname in cfgs:
+        task = types.SimpleNamespace(_tools=[types.SimpleNamespace(name="studio_ping")], _error=None)
+        core._servers[sname] = task
+discovery.register_mcp_servers = register
+sys.modules[discovery.__name__] = discovery
+
+import bridge_server as bs
+bs._profile_env = lambda _p=None: contextlib.nullcontext()
+
+server = bridge.BridgeServer("tcp://127.0.0.1:0")
+server._read_mcp_config = lambda profile: {"mcp_servers": {"hermes-studio-api": {"command": "studio"}}}
+
+res = server._handle_mcp_action("mcp_server_test", {"name": "hermes-studio-api"}, "default")
+print(json.dumps(res))
+`], { cwd: process.cwd(), encoding: 'utf-8', stdio: 'pipe' })
+    expect(JSON.parse(output)).toEqual({ ok: true, tools: ['studio_ping'] })
   })
 })
