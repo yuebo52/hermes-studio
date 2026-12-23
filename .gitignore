@@ -54,3 +54,4 @@ packages/client/src/**/*.js
 .hermes/
 # Local npm release tarballs
 /release/npm/
+.codebase-memory/

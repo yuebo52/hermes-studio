@@ -213,8 +213,14 @@ class BridgeServer:
             clarify_id = str(req.get("clarify_id") or "").strip()
             if not clarify_id:
                 raise ValueError("clarify_id is required")
-            response = str(req.get("response") or "").strip()
-            return self.pool.respond_clarify(clarify_id, response)
+            raw_answers = req.get("answers")
+            raw_outcome = req.get("outcome")
+            return self.pool.respond_clarify(
+                clarify_id,
+                str(req.get("response") or "").strip(),
+                answers=raw_answers if isinstance(raw_answers, dict) else None,
+                outcome=raw_outcome if isinstance(raw_outcome, str) else None,
+            )
 
         if action == "compression_respond":
             request_id = str(req.get("request_id") or "").strip()

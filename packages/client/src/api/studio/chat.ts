@@ -1,4 +1,5 @@
 import type { TaskPlanSnapshot } from '@/utils/task-plan'
+import type { ClarifySubmitPayload } from '@/utils/clarify'
 import { io, type Socket } from 'socket.io-client'
 import { disconnectBackgroundStatusObservers } from './background-status'
 import { onAuthInvalidated } from '../auth-invalidation'
@@ -160,6 +161,23 @@ export interface RunEvent {
     timestamp?: number
     queued?: boolean
   }
+  /** Clarify request/response event fields. */
+  clarify_id?: string
+  question?: string
+  choices?: string[] | null
+  questions?: Array<{
+    qid?: string
+    question?: string
+    choices?: string[] | null
+    choices_offered?: string[] | null
+    multi_select?: boolean
+    multiSelect?: boolean
+  }>
+  multi_select?: boolean
+  initial_response?: string
+  response_mode?: string
+  resolved?: boolean
+  stale?: boolean
 }
 
 export interface ResumeSessionPayload {
@@ -736,15 +754,22 @@ export function onSessionSettingsUpdated(handler: (event: RunEvent) => void): ()
 export function respondClarify(
   sessionId: string,
   clarifyId: string,
-  response: string,
+  response: string | ClarifySubmitPayload,
   transport: ChatRunTransport = 'chat-run',
 ): void {
   const socket = connectChatRun(null, transport)
-  socket.emit('clarify.respond', {
-    session_id: sessionId,
-    clarify_id: clarifyId,
-    response,
-  })
+  socket.emit('clarify.respond', typeof response === 'string'
+    ? {
+        session_id: sessionId,
+        clarify_id: clarifyId,
+        response,
+      }
+    : {
+        session_id: sessionId,
+        clarify_id: clarifyId,
+        answers: response.answers,
+        outcome: response.outcome,
+      })
 }
 
 export function respondToolApproval(

@@ -178,6 +178,8 @@ class AgentSession:
 class AgentPool:
     MAX_BACKGROUND_EVENTS_PER_SESSION = 500
     MAX_BACKGROUND_TASKS_PER_SESSION = 50
+    CLARIFY_TIMEOUT_SECONDS = 300
+    CLARIFY_TIMEOUT_MS = CLARIFY_TIMEOUT_SECONDS * 1000
 
     def __init__(self) -> None:
         self._sessions: dict[str, AgentSession] = {}
@@ -191,7 +193,8 @@ class AgentPool:
         self._compression_requests: dict[str, queue.Queue[dict[str, Any]]] = {}
         self._background_notification_claims: dict[tuple[str, str], dict[str, Any]] = {}
         self._suppressed_background_delegations: set[str] = set()
-        self._clarify_requests: dict[str, queue.Queue[str]] = {}
+        self._clarify_requests: dict[str, queue.Queue[Any]] = {}
+        self._clarify_sessions: dict[str, str] = {}
         self._run_context = threading.local()
         self._approval_handlers: dict[str, Callable[..., str]] = {}
         self._exec_ask_depth = 0
@@ -1030,6 +1033,7 @@ class AgentPool:
             for rid in list(self._runs):
                 if self._runs[rid].session_id == session_id:
                     del self._runs[rid]
+        self._cancel_pending_clarifications(session_id, "Session destroyed")
 
     def _append_event(self, session_id: str, event: dict[str, Any]) -> None:
         with self._lock:
@@ -1433,28 +1437,205 @@ class AgentPool:
         return callback
 
     def _clarify_callback(self, session_id: str):
-        def callback(question: str, choices: list[str] | None = None) -> str:
-            clarify_id = uuid.uuid4().hex
-            response_queue: queue.Queue[str] = queue.Queue(maxsize=1)
-            with self._lock:
-                self._clarify_requests[clarify_id] = response_queue
-            self._append_event(session_id, {
-                "event": "clarify.requested",
-                "clarify_id": clarify_id,
-                "question": str(question or ""),
-                "choices": list(choices) if choices else None,
-                "timeout_ms": 300_000,
-            })
-            try:
-                user_response = response_queue.get(timeout=300)
-            except queue.Empty:
-                user_response = "[user did not respond within 5m]"
-            finally:
-                with self._lock:
-                    self._clarify_requests.pop(clarify_id, None)
-            return user_response
+        def callback(
+            question_or_questions: Any,
+            choices: list[str] | None = None,
+            multi_select: bool = False,
+        ) -> Any:
+            if isinstance(question_or_questions, list):
+                return self._clarify_batch(session_id, question_or_questions)
+            return self._clarify_single(
+                session_id,
+                str(question_or_questions or ""),
+                list(choices) if isinstance(choices, list) else None,
+                bool(multi_select),
+            )
 
         return callback
+
+    @staticmethod
+    def _clarify_question(index: int, item: Any) -> dict[str, Any] | None:
+        if not isinstance(item, dict):
+            return None
+        question = str(item.get("question") or "").strip()
+        if not question:
+            return None
+        qid = str(item.get("qid") or "").strip() or f"q{index}"
+        raw_choices = item.get("choices")
+        choices = [
+            str(choice).strip()
+            for choice in raw_choices
+            if str(choice).strip()
+        ] if isinstance(raw_choices, list) else []
+        raw_offered = item.get("choices_offered")
+        offered = [
+            str(choice).strip()
+            for choice in raw_offered
+            if str(choice).strip()
+        ] if isinstance(raw_offered, list) else []
+        return {
+            "qid": qid,
+            "question": question,
+            "choices": choices or None,
+            "choices_offered": offered or (choices or None),
+            "multi_select": bool(item.get("multi_select") or item.get("multiSelect")),
+        }
+
+    def _clarify_event(self, clarify_id: str, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        first = questions[0] if questions else {
+            "question": "",
+            "choices": None,
+            "multi_select": False,
+        }
+        single = len(questions) == 1
+        return {
+            "event": "clarify.requested",
+            "clarify_id": clarify_id,
+            "questions": questions,
+            "question": first["question"] if single else f"{first['question']} (+{max(0, len(questions) - 1)})",
+            "choices": first["choices"] if single else None,
+            "multi_select": first["multi_select"] if single else False,
+            "timeout_ms": self.CLARIFY_TIMEOUT_MS,
+        }
+
+    @staticmethod
+    def _legacy_clarify_reply(reply: Any) -> str:
+        if isinstance(reply, dict):
+            if reply.get("outcome") in {"cancelled", "timed_out", "undelivered"}:
+                return ""
+            answers = reply.get("answers")
+            value = answers.get("q0") if isinstance(answers, dict) else None
+        else:
+            value = reply
+        if value is None:
+            return ""
+        if isinstance(value, (list, dict)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    @staticmethod
+    def _batch_clarify_reply(reply: Any, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        qids = [str(question.get("qid") or f"q{index}") for index, question in enumerate(questions)]
+        if isinstance(reply, dict):
+            raw_answers = reply.get("answers")
+            answers: dict[str, Any] = {}
+            if isinstance(raw_answers, dict):
+                for qid in qids:
+                    if qid not in raw_answers:
+                        continue
+                    value = raw_answers[qid]
+                    if value is None:
+                        answers[qid] = None
+                    elif isinstance(value, list):
+                        cleaned = [str(item).strip() for item in value if str(item).strip()]
+                        answers[qid] = cleaned or None
+                    else:
+                        text = str(value).strip()
+                        answers[qid] = text or None
+            outcome = str(reply.get("outcome") or ("submitted" if "answers" in reply else "cancelled"))
+            if outcome not in {"submitted", "cancelled", "timed_out", "undelivered"}:
+                outcome = "cancelled"
+            result: dict[str, Any] = {"answers": answers, "outcome": outcome}
+            notice = reply.get("notice")
+            if notice:
+                result["notice"] = str(notice)
+            return result
+        if isinstance(reply, str) and len(qids) == 1:
+            text = reply.strip()
+            return {"answers": {qids[0]: text or None}, "outcome": "submitted"}
+        return {"answers": {}, "outcome": "cancelled"}
+
+    def _clarify_single(
+        self,
+        session_id: str,
+        question: str,
+        choices: list[str] | None,
+        multi_select: bool = False,
+    ) -> str:
+        clarify_id = uuid.uuid4().hex
+        response_queue: queue.Queue[Any] = queue.Queue(maxsize=1)
+        normalized = self._clarify_question(0, {
+            "qid": "q0",
+            "question": question,
+            "choices": choices,
+            "multi_select": multi_select,
+        }) or {
+            "qid": "q0",
+            "question": question,
+            "choices": choices or None,
+            "choices_offered": choices or None,
+            "multi_select": bool(multi_select),
+        }
+        with self._lock:
+            self._clarify_requests[clarify_id] = response_queue
+            self._clarify_sessions[clarify_id] = session_id
+        self._append_event(session_id, self._clarify_event(clarify_id, [normalized]))
+        try:
+            reply = response_queue.get(timeout=self.CLARIFY_TIMEOUT_SECONDS)
+        except queue.Empty:
+            return "[user did not respond within 5m]"
+        finally:
+            with self._lock:
+                self._clarify_requests.pop(clarify_id, None)
+                self._clarify_sessions.pop(clarify_id, None)
+        return self._legacy_clarify_reply(reply)
+
+    def _clarify_batch(self, session_id: str, raw_questions: list[Any]) -> dict[str, Any]:
+        questions: list[dict[str, Any]] = []
+        for index, item in enumerate(raw_questions):
+            normalized = self._clarify_question(index, item)
+            if normalized is not None:
+                questions.append(normalized)
+        if not questions:
+            return {
+                "answers": {},
+                "outcome": "undelivered",
+                "notice": "No valid clarification questions were provided.",
+            }
+        clarify_id = uuid.uuid4().hex
+        response_queue: queue.Queue[Any] = queue.Queue(maxsize=1)
+        with self._lock:
+            self._clarify_requests[clarify_id] = response_queue
+            self._clarify_sessions[clarify_id] = session_id
+        self._append_event(session_id, self._clarify_event(clarify_id, questions))
+        try:
+            reply = response_queue.get(timeout=self.CLARIFY_TIMEOUT_SECONDS)
+        except queue.Empty:
+            return {
+                "answers": {},
+                "outcome": "timed_out",
+                "notice": "The user did not respond within 5m.",
+            }
+        finally:
+            with self._lock:
+                self._clarify_requests.pop(clarify_id, None)
+                self._clarify_sessions.pop(clarify_id, None)
+        return self._batch_clarify_reply(reply, questions)
+
+    def _cancel_pending_clarifications(self, session_id: str, reason: str = "cancelled") -> int:
+        if not session_id:
+            return 0
+        with self._lock:
+            clarify_ids = [
+                clarify_id
+                for clarify_id, clarify_session_id in self._clarify_sessions.items()
+                if clarify_session_id == session_id
+            ]
+            queues = [self._clarify_requests.get(clarify_id) for clarify_id in clarify_ids]
+        cancelled = 0
+        for response_queue in queues:
+            if response_queue is None:
+                continue
+            try:
+                response_queue.put_nowait({
+                    "answers": {},
+                    "outcome": "cancelled",
+                    "notice": reason,
+                })
+                cancelled += 1
+            except queue.Full:
+                pass
+        return cancelled
 
     def _approval_dispatcher(self, command: str, description: str, *, allow_permanent: bool = True) -> str:
         session_id = str(getattr(self._run_context, "session_id", "") or "")
@@ -2100,6 +2281,7 @@ class AgentPool:
         if not hasattr(session.agent, "interrupt"):
             raise RuntimeError("agent does not support interrupt")
         session.agent.interrupt(message)
+        self._cancel_pending_clarifications(session_id, "Interrupted by user")
         self._cancel_pending_approvals_for_generation(session_id, interrupted_run_id)
         deadline = time.time() + 10.0
         synced = False
@@ -2295,13 +2477,31 @@ class AgentPool:
             return {"approval_id": approval_id, "resolved": resolved, "choice": cleaned}
         return {"approval_id": approval_id, "resolved": True, "choice": cleaned}
 
-    def respond_clarify(self, clarify_id: str, response: str) -> dict[str, Any]:
+    def respond_clarify(
+        self,
+        clarify_id: str,
+        response: str | None = None,
+        *,
+        answers: dict[str, Any] | None = None,
+        outcome: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             response_queue = self._clarify_requests.get(clarify_id)
         if response_queue is None:
             return {"clarify_id": clarify_id, "resolved": False}
+        if answers is not None or outcome is not None:
+            payload: dict[str, Any] = {}
+            if isinstance(answers, dict):
+                payload["answers"] = answers
+            if isinstance(outcome, str) and outcome.strip():
+                payload["outcome"] = outcome.strip()
+            if "outcome" not in payload:
+                payload["outcome"] = "submitted"
+            reply: Any = payload
+        else:
+            reply = "" if response is None else str(response)
         try:
-            response_queue.put_nowait(response)
+            response_queue.put_nowait(reply)
         except queue.Full:
             pass
         return {"clarify_id": clarify_id, "resolved": True}
@@ -2752,6 +2952,7 @@ class AgentPool:
                 "background_interrupted": background_interrupted,
                 "background_delegation_ids": background_delegation_ids,
             }
+        self._cancel_pending_clarifications(session_id, "Session destroyed")
         if session.running and hasattr(session.agent, "interrupt"):
             try:
                 with session.lock:

@@ -9,6 +9,13 @@ import {
     pendingInteractionDeadline,
     type PendingInteractionSubmitResult,
 } from '@/utils/pending-interaction'
+import {
+    clarifyQuestionSummary,
+    hasBatchClarifyPayload,
+    normalizeClarifyQuestions,
+    type ClarifyQuestion,
+    type ClarifySubmitPayload,
+} from '@/utils/clarify'
 import { getActiveProfileName, getStoredUsername } from '@/api/client'
 import { fetchCurrentUser } from '@/api/studio/auth'
 import { formatMessageWithReference, type Attachment, type ContentBlock, type MessageReference } from './chat'
@@ -172,6 +179,8 @@ export interface GroupPendingClarify {
     clarifyId: string
     question: string
     choices: string[] | null
+    questions?: ClarifyQuestion[]
+    batch?: boolean
     initialResponse: string
     responseMode: string
     timeoutMs: number
@@ -502,14 +511,30 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         })
     }
 
-    function upsertPendingClarify(data: { roomId: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; initial_response?: string; response_mode?: string; timeout_ms?: number; remaining_timeout_ms?: number; requested_at?: number }) {
+    function upsertPendingClarify(data: {
+        roomId: string
+        agentName?: string
+        clarify_id?: string
+        question?: string
+        choices?: string[] | null
+        questions?: unknown
+        initial_response?: string
+        response_mode?: string
+        timeout_ms?: number
+        remaining_timeout_ms?: number
+        requested_at?: number
+    }) {
         if (!data.roomId || !data.clarify_id) return
+        const questions = normalizeClarifyQuestions(data as Record<string, unknown>)
+        const first = questions[0]
         pendingClarifies.value.set(pendingClarifyKey(data.roomId, data.clarify_id), {
             roomId: data.roomId,
             agentName: data.agentName || '',
             clarifyId: data.clarify_id,
-            question: data.question || '',
-            choices: Array.isArray(data.choices) ? data.choices.map(String) : null,
+            question: first?.question || clarifyQuestionSummary(questions, data.question || ''),
+            choices: first?.choices ?? (Array.isArray(data.choices) ? data.choices.map(String) : null),
+            questions,
+            batch: hasBatchClarifyPayload(data as Record<string, unknown>),
             initialResponse: String(data.initial_response || ''),
             responseMode: String(data.response_mode || ''),
             timeoutMs: Number(data.timeout_ms) || 300_000,
@@ -1915,7 +1940,11 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         return respondApprovalFor(pending.roomId, pending.approvalId, choice)
     }
 
-    async function respondClarifyFor(roomId: string, clarifyId: string, response: string): Promise<PendingInteractionSubmitResult> {
+    async function respondClarifyFor(
+        roomId: string,
+        clarifyId: string,
+        response: string | ClarifySubmitPayload,
+    ): Promise<PendingInteractionSubmitResult> {
         const key = pendingClarifyKey(roomId, clarifyId)
         const pending = pendingClarifies.value.get(key)
         if (!pending) return 'missing'
@@ -1924,11 +1953,19 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         let stale = false
         try {
             await new Promise<void>((resolve, reject) => {
-                socket.emit('clarify.respond', {
-                    roomId: pending.roomId,
-                    clarify_id: pending.clarifyId,
-                    response,
-                }, (res: any) => {
+                const payload = typeof response === 'string'
+                    ? {
+                        roomId: pending.roomId,
+                        clarify_id: pending.clarifyId,
+                        response,
+                    }
+                    : {
+                        roomId: pending.roomId,
+                        clarify_id: pending.clarifyId,
+                        answers: response.answers,
+                        outcome: response.outcome,
+                    }
+                socket.emit('clarify.respond', payload, (res: any) => {
                     if (res?.error) reject(new Error(res.error))
                     else {
                         resolved = res?.resolved !== false
@@ -1953,7 +1990,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         return 'submitted'
     }
 
-    async function respondClarify(response: string): Promise<PendingInteractionSubmitResult> {
+    async function respondClarify(response: string | ClarifySubmitPayload): Promise<PendingInteractionSubmitResult> {
         const pending = activePendingClarify.value
         if (!pending) return 'missing'
         return respondClarifyFor(pending.roomId, pending.clarifyId, response)

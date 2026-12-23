@@ -1315,6 +1315,77 @@ describe('group chat store baseline lifecycle', () => {
     expect(store.pendingClarifies.size).toBe(0)
   })
 
+  it('normalizes batch clarifications and emits structured group answers', async () => {
+    const store = await loadStore()
+    await store.connect()
+    store.currentRoomId = 'room-b'
+    const questions = [
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choices_offered: ['Male', 'Female'],
+        multi_select: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choices_offered: null,
+        multi_select: false,
+      },
+    ]
+    emitSocket('clarify.requested', {
+      roomId: 'room-b',
+      agentName: 'Agent',
+      clarify_id: 'clarify-batch',
+      question: 'Gender? (+1)',
+      choices: null,
+      questions,
+      timeout_ms: 300_000,
+    })
+
+    const pending = store.pendingClarifies.get('room-b:clarify-batch')!
+    expect(pending).toMatchObject({
+      clarifyId: 'clarify-batch',
+      question: 'Gender?',
+      batch: true,
+    })
+    expect(pending.questions).toEqual([
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choicesOffered: ['Male', 'Female'],
+        multiSelect: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choicesOffered: null,
+        multiSelect: false,
+      },
+    ])
+    groupChatApiMock.socket.emit.mockImplementationOnce((event: string, _data: any, ack?: Function) => {
+      if (event === 'clarify.respond') ack?.({ ok: true, resolved: true })
+      return groupChatApiMock.socket
+    })
+
+    await store.respondClarifyFor('room-b', 'clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })
+
+    expect(groupChatApiMock.socket.emit).toHaveBeenCalledWith('clarify.respond', {
+      roomId: 'room-b',
+      clarify_id: 'clarify-batch',
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    }, expect.any(Function))
+    expect(store.pendingClarifies.size).toBe(0)
+  })
+
   it('restores pending room interactions when joining after a refresh', async () => {
     groupChatApiMock.socket.emit.mockImplementation((event: string, data: any, ack?: Function) => {
       if (event === 'join' && ack) ack({

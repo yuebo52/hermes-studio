@@ -182,6 +182,26 @@ describe('ChatRunSocket clarify responses', { timeout: 15_000 }, () => {
     })
   })
 
+  it('forwards structured clarify answers and outcome to the bridge', async () => {
+    bridgeMock.clarifyRespond.mockResolvedValue({ ok: true, resolved: true })
+    const { ChatRunSocket } = await import('../../packages/server/src/modules/studio/sockets/chat-run')
+    const { handlers, io, socket } = createSocketHarness()
+    const server = new ChatRunSocket(io as any)
+
+    ;(server as any).onConnection(socket)
+    await handlers.get('clarify.respond')?.({
+      session_id: 'session-1',
+      clarify_id: 'clarify-batch',
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })
+
+    expect(bridgeMock.clarifyRespond).toHaveBeenCalledWith('clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })
+  })
+
   it('does not replay answered clarify prompts when the session resumes', async () => {
     bridgeMock.clarifyRespond.mockResolvedValue({ ok: true, resolved: true })
     const { ChatRunSocket } = await import('../../packages/server/src/modules/studio/sockets/chat-run')

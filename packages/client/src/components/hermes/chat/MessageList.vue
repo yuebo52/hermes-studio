@@ -20,6 +20,7 @@ import LiveReasoningStatus from "./LiveReasoningStatus.vue";
 import ToolRunCard from "./ToolRunCard.vue";
 import MessageQueueFloatPanel from "./MessageQueueFloatPanel.vue";
 import PendingInteractionCountdown from "./PendingInteractionCountdown.vue";
+import ClarifyQuestionsForm from "./ClarifyQuestionsForm.vue";
 import { LIVE_CHAT_MAX_LOADED_MESSAGES, parseMessageReference, useChatStore, type Message } from "@/stores/hermes/chat";
 import { useProfilesStore } from "@/stores/hermes/profiles";
 import { useToolTraceVisibility } from "@/composables/useToolTraceVisibility";
@@ -28,6 +29,7 @@ import { messageScrollPositionKey, rememberMessageScrollPosition } from "./messa
 import { chatSessionAgentAvatar } from "@/utils/chat-agent-avatar";
 import { parseThinking } from "@/utils/thinking-parser";
 import { groupCompletedToolsByRun } from "./tool-run-grouping";
+import { pendingClarifyIsBatch, type ClarifySubmitPayload } from "@/utils/clarify";
 
 const props = withDefaults(defineProps<{
   approvalPortalToBody?: boolean
@@ -304,6 +306,9 @@ const canInsertQueuedMessages = computed(() => {
 });
 const visibleApproval = computed(() => chatStore.activePendingApproval);
 const visibleClarify = computed(() => chatStore.activePendingClarify);
+const isStructuredClarify = computed(() =>
+  Boolean(visibleClarify.value && pendingClarifyIsBatch(visibleClarify.value)),
+);
 const clarifyResponse = ref("");
 watch(
   () => visibleClarify.value?.clarifyId,
@@ -375,6 +380,11 @@ function handleClarify(response?: string) {
       ? clarifyResponse.value
       : clarifyResponse.value.trim();
   chatStore.respondToClarify(finalResponse);
+  clarifyResponse.value = "";
+}
+
+function handleClarifyPayload(payload: ClarifySubmitPayload) {
+  chatStore.respondToClarify(payload);
   clarifyResponse.value = "";
 }
 
@@ -998,32 +1008,42 @@ defineExpose({
             <PendingInteractionCountdown :deadline="visibleClarify.countdownDeadline" />
           </div>
           <div class="approval-float-title">{{ t("chat.clarifyTitle") }}</div>
-          <div class="approval-float-desc">{{ visibleClarify.question }}</div>
-          <div v-if="visibleClarify.choices && visibleClarify.choices.length" class="approval-float-actions">
-            <NButton
-              v-for="choice in visibleClarify.choices"
-              :key="choice"
-              size="small"
-              type="primary"
-              @click="handleClarify(choice)"
-            >
-              {{ choice }}
-            </NButton>
-            <NButton size="small" type="error" secondary @click="handleClarify('')">
-              {{ t("chat.clarifyDismiss") }}
-            </NButton>
-          </div>
-          <div class="clarify-float-input-row">
-            <NInput
-              v-model:value="clarifyResponse"
-              size="small"
-              :type="visibleClarify.responseMode === 'editor' ? 'textarea' : 'text'"
-              :placeholder="t('chat.clarifyPlaceholder')"
-            />
-            <NButton size="small" type="primary" @click="handleClarify()">
-              {{ t("chat.clarifySubmit") }}
-            </NButton>
-          </div>
+          <ClarifyQuestionsForm
+            v-if="isStructuredClarify"
+            :questions="visibleClarify.questions || []"
+            :initial-response="visibleClarify.initialResponse"
+            :response-mode="visibleClarify.responseMode"
+            @submit="handleClarifyPayload"
+            @cancel="handleClarifyPayload"
+          />
+          <template v-else>
+            <div class="approval-float-desc">{{ visibleClarify.question }}</div>
+            <div v-if="visibleClarify.choices && visibleClarify.choices.length" class="approval-float-actions">
+              <NButton
+                v-for="choice in visibleClarify.choices"
+                :key="choice"
+                size="small"
+                type="primary"
+                @click="handleClarify(choice)"
+              >
+                {{ choice }}
+              </NButton>
+              <NButton size="small" type="error" secondary @click="handleClarify('')">
+                {{ t("chat.clarifyDismiss") }}
+              </NButton>
+            </div>
+            <div class="clarify-float-input-row">
+              <NInput
+                v-model:value="clarifyResponse"
+                size="small"
+                :type="visibleClarify.responseMode === 'editor' ? 'textarea' : 'text'"
+                :placeholder="t('chat.clarifyPlaceholder')"
+              />
+              <NButton size="small" type="primary" @click="handleClarify()">
+                {{ t("chat.clarifySubmit") }}
+              </NButton>
+            </div>
+          </template>
         </div>
       </Transition>
       <Transition name="queue-float">

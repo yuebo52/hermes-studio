@@ -34,6 +34,7 @@ import GroupChatInput from './GroupChatInput.vue'
 import GroupRoomAgentAvatar from './GroupRoomAgentAvatar.vue'
 import MessageQueueFloatPanel from '@/components/hermes/chat/MessageQueueFloatPanel.vue'
 import PendingInteractionCountdown from '@/components/hermes/chat/PendingInteractionCountdown.vue'
+import ClarifyQuestionsForm from '@/components/hermes/chat/ClarifyQuestionsForm.vue'
 import FolderPicker from '@/components/hermes/chat/FolderPicker.vue'
 import ProfileAvatar from '@/components/hermes/profiles/ProfileAvatar.vue'
 import PageSidebarNav from '@/components/layout/PageSidebarNav.vue'
@@ -73,6 +74,7 @@ import {
 } from '@/utils/group-agent-avatar'
 import { generateGroupChatInviteCode } from '@/utils/group-chat-invite-code'
 import { buildRemoteGroupChatRooms, type RemoteGroupChatRoom } from '@/utils/group-chat-remote-rooms'
+import { pendingClarifyIsBatch, type ClarifySubmitPayload } from '@/utils/clarify'
 import { handoffErrorTranslationKey } from './handoff-presentation'
 import { clearGroupChatRoomDraft } from './group-chat-room-drafts'
 import {
@@ -674,6 +676,7 @@ const visibleClarify = computed(() =>
         ? store.activePendingClarify
         : null,
 )
+const isStructuredClarify = computed(() => Boolean(visibleClarify.value && pendingClarifyIsBatch(visibleClarify.value)))
 watch(
     () => visibleClarify.value?.clarifyId,
     () => { clarifyResponse.value = visibleClarify.value?.initialResponse || '' },
@@ -2092,6 +2095,16 @@ async function handleClarify(response?: string) {
     }
 }
 
+async function handleClarifyPayload(payload: ClarifySubmitPayload) {
+    if (!currentRoomCanManage.value) return
+    try {
+        await store.respondClarify(payload)
+        clarifyResponse.value = ''
+    } catch (err: any) {
+        message.error(err.message || t('common.saveFailed'))
+    }
+}
+
 function handleClarifyKeydown(event: KeyboardEvent) {
     if (visibleClarify.value?.responseMode === 'editor') return
     event.preventDefault()
@@ -2558,21 +2571,31 @@ function handleClarifyKeydown(event: KeyboardEvent) {
                                 <div class="approval-float-title">
                                     <span v-if="visibleClarify.agentName">@{{ visibleClarify.agentName }} · </span>{{ t('chat.clarifyTitle') }}
                                 </div>
-                                <div class="approval-float-desc">{{ visibleClarify.question }}</div>
-                                <div v-if="visibleClarify.choices?.length" class="approval-float-actions">
-                                    <NButton v-for="choice in visibleClarify.choices" :key="choice" size="small" type="primary" @click="handleClarify(choice)">
-                                        {{ choice }}
-                                    </NButton>
-                                    <NButton size="small" type="error" secondary @click="handleClarify('')">
-                                        {{ t('chat.clarifyDismiss') }}
-                                    </NButton>
-                                </div>
-                                <div class="clarify-float-input-row">
-                                    <NInput v-model:value="clarifyResponse" size="small" :type="visibleClarify.responseMode === 'editor' ? 'textarea' : 'text'" :placeholder="t('chat.clarifyPlaceholder')" @keydown.enter="handleClarifyKeydown" />
-                                    <NButton size="small" type="primary" :disabled="visibleClarify.responseMode !== 'editor' && !clarifyResponse.trim()" @click="handleClarify()">
-                                        {{ t('chat.clarifySubmit') }}
-                                    </NButton>
-                                </div>
+                                <ClarifyQuestionsForm
+                                    v-if="isStructuredClarify"
+                                    :questions="visibleClarify.questions || []"
+                                    :initial-response="visibleClarify.initialResponse"
+                                    :response-mode="visibleClarify.responseMode"
+                                    @submit="handleClarifyPayload"
+                                    @cancel="handleClarifyPayload"
+                                />
+                                <template v-else>
+                                    <div class="approval-float-desc">{{ visibleClarify.question }}</div>
+                                    <div v-if="visibleClarify.choices?.length" class="approval-float-actions">
+                                        <NButton v-for="choice in visibleClarify.choices" :key="choice" size="small" type="primary" @click="handleClarify(choice)">
+                                            {{ choice }}
+                                        </NButton>
+                                        <NButton size="small" type="error" secondary @click="handleClarify('')">
+                                            {{ t('chat.clarifyDismiss') }}
+                                        </NButton>
+                                    </div>
+                                    <div class="clarify-float-input-row">
+                                        <NInput v-model:value="clarifyResponse" size="small" :type="visibleClarify.responseMode === 'editor' ? 'textarea' : 'text'" :placeholder="t('chat.clarifyPlaceholder')" @keydown.enter="handleClarifyKeydown" />
+                                        <NButton size="small" type="primary" :disabled="visibleClarify.responseMode !== 'editor' && !clarifyResponse.trim()" @click="handleClarify()">
+                                            {{ t('chat.clarifySubmit') }}
+                                        </NButton>
+                                    </div>
+                                </template>
                             </div>
                         </Transition>
                     </div>

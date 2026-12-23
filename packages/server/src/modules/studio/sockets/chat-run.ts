@@ -15,6 +15,7 @@ import { getSessionTaskPlans } from '../services/task-plans'
 import { bindLegacyAppEvents } from '../services/webhooks/legacy-app-events'
 import { bindAppEventSubscription } from '../services/webhooks/app-events'
 import { mobileDeviceRoom, mobileDeviceId, sameMobileDevice, mobileEventAllowed, type MobileDeviceTarget } from '../services/chat-run/mobile-device-target'
+import { legacyClarifyResponse, normalizeClarifyAnswers, normalizeClarifyOutcome, type ClarifySubmitPayload } from '../public/clarify'
 /**
  * ChatRunSocket — Socket.IO namespace /chat-run.
  *
@@ -1244,7 +1245,13 @@ export class ChatRunSocket {
       }
     })
 
-    socket.on('clarify.respond', async (data: { session_id?: string; clarify_id?: string; response?: string }) => {
+    socket.on('clarify.respond', async (data: {
+      session_id?: string
+      clarify_id?: string
+      response?: string
+      answers?: Record<string, unknown>
+      outcome?: string
+    }) => {
       if (!data.session_id || !data.clarify_id) return
       try {
         requireSocketSessionAccess(data.session_id)
@@ -1258,7 +1265,14 @@ export class ChatRunSocket {
         })
         return
       }
-      const mcpResult = this.clarificationRuns.respond(data.session_id, data.clarify_id, data.response)
+      const answers = normalizeClarifyAnswers(data.answers)
+      const outcome = normalizeClarifyOutcome(data.outcome)
+      const legacyResponse = legacyClarifyResponse({
+        response: data.response,
+        answers,
+        outcome,
+      })
+      const mcpResult = this.clarificationRuns.respond(data.session_id, data.clarify_id, legacyResponse)
       if (mcpResult.handled) {
         if (!mcpResult.resolved) socket.emit('clarify.resolved', {
           event: 'clarify.resolved', session_id: data.session_id, clarify_id: data.clarify_id,
@@ -1269,7 +1283,7 @@ export class ChatRunSocket {
       const ekkoResult = respondToEkkoClarification(
         data.session_id,
         data.clarify_id,
-        data.response,
+        legacyResponse,
       )
       if (ekkoResult.handled) {
         if (!ekkoResult.resolved) {
@@ -1287,7 +1301,7 @@ export class ChatRunSocket {
       const codingAgentResult = codingAgentRunManager.resolveClarification(
         data.session_id,
         data.clarify_id,
-        data.response,
+        legacyResponse,
       )
       if (codingAgentResult.handled) {
         this.emitToSession(socket, data.session_id, 'clarify.resolved', {
@@ -1303,7 +1317,12 @@ export class ChatRunSocket {
       }
       try {
         if (shared && !buildResumeEvents(this.sessionMap.get(data.session_id)?.events || []).some(entry => entry.event === 'clarify.requested' && entry.data?.clarify_id === data.clarify_id)) throw new Error('Clarification does not belong to this session')
-        const result = await this.bridge.clarifyRespond(data.clarify_id, data.response || '')
+        const result = answers || outcome
+          ? await this.bridge.clarifyRespond(data.clarify_id, {
+              ...(answers ? { answers } : {}),
+              ...(outcome ? { outcome } : {}),
+            })
+          : await this.bridge.clarifyRespond(data.clarify_id, data.response || '')
         const resolved = Boolean((result as any)?.resolved)
         this.emitToSession(socket, data.session_id, 'clarify.resolved', {
           event: 'clarify.resolved',
@@ -1462,10 +1481,15 @@ export class ChatRunSocket {
     return codingAgentRunManager.resolveApproval(sessionId, approvalId, choice).resolved
   }
 
-  respondCodingAgentClarification(sessionId: string, clarifyId: string, response: string): boolean {
-    const result = this.clarificationRuns.respond(sessionId, clarifyId, response)
+  respondCodingAgentClarification(
+    sessionId: string,
+    clarifyId: string,
+    response: string | ClarifySubmitPayload,
+  ): boolean {
+    const responseText = typeof response === 'string' ? response : legacyClarifyResponse(response)
+    const result = this.clarificationRuns.respond(sessionId, clarifyId, responseText)
     if (result.handled) return result.resolved
-    return codingAgentRunManager.resolveClarification(sessionId, clarifyId, response).resolved
+    return codingAgentRunManager.resolveClarification(sessionId, clarifyId, responseText).resolved
   }
 
   // --- Run dispatcher ---

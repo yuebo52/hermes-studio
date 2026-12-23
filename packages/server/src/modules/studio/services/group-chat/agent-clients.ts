@@ -8,6 +8,7 @@ import { io, Socket } from 'socket.io-client'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import { getToken } from '../../public/auth'
 import { logger } from '../../public/logging'
+import { clarifyQuestionsFromEvent, type ClarifySubmitPayload } from '../../public/clarify'
 import { countTokens } from '../context-compressor'
 import {
     cancelGroupEkkoClarification,
@@ -257,7 +258,7 @@ export interface GroupAgentExecutor {
     getActiveSessionId(roomId: string): string | undefined
     isActiveSession(roomId: string, sessionId: string): boolean
     respondApproval?(approvalId: string, choice: string): Promise<boolean>
-    respondClarify?(clarifyId: string, response: string): Promise<boolean>
+    respondClarify?(clarifyId: string, response: string | ClarifySubmitPayload): Promise<boolean>
     cancelClarify?(clarifyId: string, sessionId: string, runId: string): Promise<boolean>
     replyToMention(
         roomId: string,
@@ -336,7 +337,7 @@ export interface GroupChatRunService {
     abortSession(sessionId: string, reason?: string): Promise<void>
     disposeSession?(sessionId: string): Promise<void>
     respondCodingAgentApproval?(sessionId: string, approvalId: string, choice: string): boolean
-    respondCodingAgentClarification?(sessionId: string, clarifyId: string, response: string): boolean
+    respondCodingAgentClarification?(sessionId: string, clarifyId: string, response: string | ClarifySubmitPayload): boolean
 }
 
 // ─── Agent Client (single connection) ─────────────────────────
@@ -504,7 +505,7 @@ export class AgentClient implements GroupAgentExecutor {
         return Promise.resolve(false)
     }
 
-    respondClarify(clarifyId: string, response: string): Promise<boolean> {
+    respondClarify(clarifyId: string, response: string | ClarifySubmitPayload): Promise<boolean> {
         if (!this.chatRunService?.respondCodingAgentClarification) return Promise.resolve(false)
         for (const sessionId of this.activeSessions.values()) {
             if (this.chatRunService.respondCodingAgentClarification(sessionId, clarifyId, response)) return Promise.resolve(true)
@@ -1744,6 +1745,7 @@ export class AgentClient implements GroupAgentExecutor {
                     choice: (ev as any).choice,
                 })
             } else if (eventType === 'clarify.requested') {
+                const questions = clarifyQuestionsFromEvent(ev as Record<string, unknown>)
                 this.emitClarifyRequested(roomId, {
                     event: 'clarify.requested',
                     agentSessionId: sessionId,
@@ -1752,6 +1754,8 @@ export class AgentClient implements GroupAgentExecutor {
                     clarify_id: (ev as any).clarify_id,
                     question: (ev as any).question,
                     choices: Array.isArray((ev as any).choices) ? (ev as any).choices : null,
+                    ...(questions.length ? { questions } : {}),
+                    ...(typeof (ev as any).multi_select === 'boolean' ? { multi_select: (ev as any).multi_select } : {}),
                     initial_response: (ev as any).initial_response,
                     response_mode: (ev as any).response_mode,
                     timeout_ms: (ev as any).timeout_ms,

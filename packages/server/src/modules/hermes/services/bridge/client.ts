@@ -29,6 +29,12 @@ function envPositiveInt(name: string): number | undefined {
 }
 
 export type AgentBridgeStatus = 'running' | 'complete' | 'interrupted' | 'error'
+export type AgentBridgeClarifyOutcome = 'submitted' | 'cancelled' | 'timed_out' | 'undelivered'
+
+export interface AgentBridgeClarifyResponse {
+  answers?: Record<string, string | string[] | null>
+  outcome?: AgentBridgeClarifyOutcome
+}
 
 export interface AgentBridgeOptions {
   endpoint?: string
@@ -695,8 +701,15 @@ export class AgentBridgeClient {
     return this.request({ action: 'approval_respond', approval_id: approvalId, choice })
   }
 
-  clarifyRespond(clarifyId: string, response: string): Promise<AgentBridgeResponse> {
-    return this.request({ action: 'clarify_respond', clarify_id: clarifyId, response })
+  clarifyRespond(
+    clarifyId: string,
+    response: string | AgentBridgeClarifyResponse,
+  ): Promise<AgentBridgeResponse> {
+    return this.request({
+      action: 'clarify_respond',
+      clarify_id: clarifyId,
+      ...(typeof response === 'string' ? { response } : response),
+    })
   }
 
   compressionRespond(

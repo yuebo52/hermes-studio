@@ -831,6 +831,54 @@ describe('group chat approval and context baseline', () => {
     expect(bridgeClarify).toHaveBeenCalledWith('clarify-hermes', 'yes')
   })
 
+  it('relays batch clarifications and routes structured answers to the Hermes bridge', async () => {
+    const { agent, human, agentSessionId } = await joinPair()
+    const bridgeClarify = vi.spyOn(AgentBridgeClient.prototype, 'clarifyRespond')
+      .mockResolvedValue({ resolved: true } as any)
+    const requested = once<any>(human, 'clarify.requested')
+    const questions = [
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choices_offered: ['Male', 'Female'],
+        multi_select: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choices_offered: null,
+        multi_select: false,
+      },
+    ]
+    agent.emit('clarify.requested', {
+      roomId: 'room-1',
+      agentName: 'Agent',
+      agentSessionId,
+      clarify_id: 'clarify-batch',
+      question: 'Gender? (+1)',
+      choices: null,
+      questions,
+      timeout_ms: 300_000,
+    })
+
+    await expect(requested).resolves.toMatchObject({
+      clarify_id: 'clarify-batch',
+      questions,
+    })
+    await expect(emitAck(human, 'clarify.respond', {
+      roomId: 'room-1',
+      clarify_id: 'clarify-batch',
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })).resolves.toEqual({ ok: true, resolved: true })
+    expect(bridgeClarify).toHaveBeenCalledWith('clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })
+  })
+
   it('restores pending approvals and clarifications to a room manager on rejoin', async () => {
     const { agent, human, agentSessionId } = await joinPair()
     agent.emit('approval.requested', {

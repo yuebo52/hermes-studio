@@ -18,6 +18,13 @@ import { detectThinkingBoundary } from '@/utils/thinking-parser'
 import { isKnownBridgeSessionCommand } from '@/utils/hermes/bridge-session-commands'
 import { responseErrorMessage } from '@/utils/http-error'
 import {
+  clarifyQuestionSummary,
+  hasBatchClarifyPayload,
+  normalizeClarifyQuestions,
+  type ClarifyQuestion,
+  type ClarifySubmitPayload,
+} from '@/utils/clarify'
+import {
   isPendingInteractionExpiredError,
   notifyPendingInteractionExpired,
   pendingInteractionDeadline,
@@ -432,6 +439,8 @@ export interface PendingClarify {
   clarifyId: string
   question: string
   choices: string[] | null
+  questions?: ClarifyQuestion[]
+  batch?: boolean
   initialResponse: string
   responseMode: string
   timeoutMs: number
@@ -3295,11 +3304,15 @@ export const useChatStore = defineStore('chat', () => {
     const clarifyId = (evt as any).clarify_id as string | undefined
     if (!sid || !clarifyId) return
     if (pendingClarifyResponseIds.get(sid) !== clarifyId) pendingClarifyResponseIds.delete(sid)
+    const questions = normalizeClarifyQuestions(evt)
+    const first = questions[0]
     pendingClarifies.value.set(sid, {
       sessionId: sid,
       clarifyId,
-      question: String((evt as any).question || ''),
-      choices: Array.isArray((evt as any).choices) ? (evt as any).choices : null,
+      question: first?.question || clarifyQuestionSummary(questions, String((evt as any).question || '')),
+      choices: first?.choices ?? (Array.isArray((evt as any).choices) ? (evt as any).choices : null),
+      questions,
+      batch: hasBatchClarifyPayload(evt),
       initialResponse: String((evt as any).initial_response || ''),
       responseMode: String((evt as any).response_mode || ''),
       timeoutMs: Number((evt as any).timeout_ms) || 300000,
@@ -3369,7 +3382,11 @@ export const useChatStore = defineStore('chat', () => {
     pendingClarifies.value = new Map(pendingClarifies.value)
   }
 
-  function respondToClarifyFor(sessionId: string, clarifyId: string, response: string): PendingInteractionSubmitResult {
+  function respondToClarifyFor(
+    sessionId: string,
+    clarifyId: string,
+    response: string | ClarifySubmitPayload,
+  ): PendingInteractionSubmitResult {
     const pending = pendingClarifies.value.get(sessionId)
     if (!pending || pending.clarifyId !== clarifyId) return 'missing'
     respondClarify(sessionId, clarifyId, response, runtimeTransport())
@@ -3377,7 +3394,7 @@ export const useChatStore = defineStore('chat', () => {
     return 'submitted'
   }
 
-  function respondToClarify(response: string): PendingInteractionSubmitResult {
+  function respondToClarify(response: string | ClarifySubmitPayload): PendingInteractionSubmitResult {
     const pending = activePendingClarify.value
     if (!pending) return 'missing'
     const result = respondToClarifyFor(pending.sessionId, pending.clarifyId, response)

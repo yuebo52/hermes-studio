@@ -8,6 +8,7 @@ const chatApi = vi.hoisted(() => ({
   registerSessionHandlers: vi.fn(),
   globalPendingHandler: undefined as undefined | ((event: any) => void),
   unregisterSessionHandlers: vi.fn(),
+  respondClarify: vi.fn(),
 }))
 
 const completionSoundMock = vi.hoisted(() => ({
@@ -22,7 +23,7 @@ vi.mock('@/api/studio/chat', () => ({
   unregisterSessionHandlers: chatApi.unregisterSessionHandlers,
   getChatRunSocket: vi.fn(() => ({ emit: vi.fn() })),
   respondToolApproval: vi.fn(),
-  respondClarify: vi.fn(),
+  respondClarify: chatApi.respondClarify,
   onPeerUserMessage: vi.fn((handler: (event: any) => void) => { chatApi.globalPendingHandler = handler; return vi.fn() }),
   onApprovalRequested: vi.fn(() => vi.fn()),
   onApprovalResolved: vi.fn(() => vi.fn()),
@@ -173,6 +174,72 @@ describe('chat store error handling - #1644', () => {
     expect(store.pendingApprovals.get('session-b')!.countdownDeadline - now).toBeLessThanOrEqual(42_100)
     expect(store.pendingClarifies.get('session-b')!.countdownDeadline - now).toBeGreaterThanOrEqual(16_900)
     expect(store.pendingClarifies.get('session-b')!.countdownDeadline - now).toBeLessThanOrEqual(17_100)
+  })
+
+  it('normalizes batch clarifications and forwards structured answers', () => {
+    const store = useChatStore()
+    store.sessions = [makeSession('session-b')]
+    const questions = [
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choices_offered: ['Male', 'Female'],
+        multi_select: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choices_offered: null,
+        multi_select: false,
+      },
+    ]
+
+    chatApi.globalPendingHandler?.({
+      event: 'clarify.requested',
+      session_id: 'session-b',
+      clarify_id: 'clarify-batch',
+      question: 'Gender? (+1)',
+      choices: null,
+      questions,
+      timeout_ms: 300_000,
+    })
+
+    const pending = store.pendingClarifies.get('session-b')!
+    expect(pending).toMatchObject({
+      clarifyId: 'clarify-batch',
+      question: 'Gender?',
+      choices: ['Male (Recommended)', 'Female'],
+      batch: true,
+    })
+    expect(pending.questions).toEqual([
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choicesOffered: ['Male', 'Female'],
+        multiSelect: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choicesOffered: null,
+        multiSelect: false,
+      },
+    ])
+
+    expect(store.respondToClarifyFor('session-b', 'clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })).toBe('submitted')
+    expect(chatApi.respondClarify).toHaveBeenCalledWith(
+      'session-b',
+      'clarify-batch',
+      { answers: { q0: 'Male (Recommended)', q1: '1990-05-01' }, outcome: 'submitted' },
+      'chat-run',
+    )
   })
 
   it('keeps a pending approval when the authoritative response is unresolved', () => {

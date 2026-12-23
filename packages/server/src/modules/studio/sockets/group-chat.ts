@@ -33,6 +33,13 @@ import { authenticateUserToken, isAuthEnabled, type AuthenticatedUser } from '..
 import { getUserAvatar } from '../public/users'
 import { config } from '../public/config'
 import { createSocketIoCorsOrigin, shouldRejectUpgradeOrigin } from '../public/security'
+import {
+    clarifyQuestionsFromEvent,
+    legacyClarifyResponse,
+    normalizeClarifyAnswers,
+    normalizeClarifyOutcome,
+    type ClarifyQuestion,
+} from '../public/clarify'
 import { paginateRecentGroupMessagesCanonical, sliceGroupMessagesCanonical, type GroupMessageCursorCutoff } from '../services/group-chat/group-message-ordering'
 import { GroupRoomSummaryService, type GroupRoomSummary } from '../services/group-chat/room-summary'
 import { isAgentMentioned, isAllAgentsMentioned, isReservedMentionName, resolveMentionTargets } from '../services/group-chat/mention-routing'
@@ -128,6 +135,7 @@ interface PendingGroupClarifyRoute {
     clarifyId: string
     question: string
     choices: string[] | null
+    questions: ClarifyQuestion[]
     initialResponse: string
     responseMode: string
     timeoutMs: number
@@ -3275,6 +3283,7 @@ export class GroupChatServer {
                 clarify_id: route.clarifyId,
                 question: route.question,
                 choices: route.choices,
+                questions: route.questions,
                 initial_response: route.initialResponse,
                 response_mode: route.responseMode,
                 timeout_ms: route.timeoutMs,
@@ -4042,9 +4051,9 @@ export class GroupChatServer {
         socket.on('approval.requested', (data: { roomId?: string; agentName?: string; approval_id?: string; command?: string; description?: string; choices?: string[]; allow_permanent?: boolean; timeout_ms?: number; agentSessionId?: string; runId?: string }) => this.handleApprovalRequested(socket, data))
         socket.on('approval.resolved', (data: { roomId?: string; agentName?: string; approval_id?: string; choice?: string; agentSessionId?: string }) => this.handleApprovalResolved(socket, data))
         socket.on('approval.respond', (data: { roomId?: string; approval_id?: string; choice?: string }, ack?: (response?: unknown) => void) => this.handleApprovalRespond(socket, data, ack))
-        socket.on('clarify.requested', (data: { roomId?: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; initial_response?: string; response_mode?: string; timeout_ms?: number; agentSessionId?: string; runId?: string; runtimeRunId?: string }) => this.handleClarifyRequested(socket, data))
+        socket.on('clarify.requested', (data: { roomId?: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; questions?: unknown; initial_response?: string; response_mode?: string; timeout_ms?: number; agentSessionId?: string; runId?: string; runtimeRunId?: string }) => this.handleClarifyRequested(socket, data))
         socket.on('clarify.resolved', (data: { roomId?: string; agentName?: string; clarify_id?: string; resolved?: boolean; reason?: string; agentSessionId?: string }) => this.handleClarifyResolved(socket, data))
-        socket.on('clarify.respond', (data: { roomId?: string; clarify_id?: string; response?: string }, ack?: (response?: unknown) => void) => this.handleClarifyRespond(socket, data, ack))
+        socket.on('clarify.respond', (data: { roomId?: string; clarify_id?: string; response?: string; answers?: Record<string, unknown>; outcome?: string }, ack?: (response?: unknown) => void) => this.handleClarifyRespond(socket, data, ack))
         socket.on('disconnect', () => this.handleDisconnect(socket))
     }
 
@@ -5453,13 +5462,15 @@ export class GroupChatServer {
         }
     }
 
-    private handleClarifyRequested(socket: Socket, data: { roomId?: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; initial_response?: string; response_mode?: string; timeout_ms?: number; agentSessionId?: string; runId?: string; runtimeRunId?: string }): void {
+    private handleClarifyRequested(socket: Socket, data: { roomId?: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; questions?: unknown; initial_response?: string; response_mode?: string; timeout_ms?: number; agentSessionId?: string; runId?: string; runtimeRunId?: string }): void {
         const roomId = data.roomId
         const agentName = data.agentName || ''
         if (!roomId || !data.clarify_id || !this.getCurrentAgentEventMember(socket, roomId, agentName, data.agentSessionId)) return
         const timeoutMs = normalizePendingInteractionTimeout(data.timeout_ms)
         const routeKey = this.pendingClarifyRouteKey(roomId, data.clarify_id)
         this.takePendingClarifyRoute(routeKey)
+        const questions = clarifyQuestionsFromEvent(data as Record<string, unknown>)
+        const first = questions[0]
         const route: PendingGroupClarifyRoute = {
             roomId,
             agentName,
@@ -5467,8 +5478,9 @@ export class GroupChatServer {
             runId: String(data.runId || '').trim(),
             runtimeRunId: String(data.runtimeRunId || '').trim(),
             clarifyId: data.clarify_id,
-            question: data.question || '',
-            choices: Array.isArray(data.choices) ? data.choices.map(String) : null,
+            question: data.question || first?.question || '',
+            choices: Array.isArray(data.choices) ? data.choices.map(String) : (first?.choices ?? null),
+            questions,
             initialResponse: String(data.initial_response || '').slice(0, 20_000),
             responseMode: ['select', 'input', 'editor'].includes(String(data.response_mode || ''))
                 ? String(data.response_mode)
@@ -5486,6 +5498,7 @@ export class GroupChatServer {
             clarify_id: route.clarifyId,
             question: route.question,
             choices: route.choices,
+            questions: route.questions,
             initial_response: route.initialResponse,
             response_mode: route.responseMode,
             timeout_ms: route.timeoutMs,
@@ -5511,7 +5524,7 @@ export class GroupChatServer {
         })
     }
 
-    private async handleClarifyRespond(socket: Socket, data: { roomId?: string; clarify_id?: string; response?: string }, ack?: (response?: unknown) => void): Promise<void> {
+    private async handleClarifyRespond(socket: Socket, data: { roomId?: string; clarify_id?: string; response?: string; answers?: Record<string, unknown>; outcome?: string }, ack?: (response?: unknown) => void): Promise<void> {
         const roomId = data.roomId
         if (!roomId || !data.clarify_id) {
             ack?.({ error: 'roomId and clarify_id are required' })
@@ -5531,13 +5544,22 @@ export class GroupChatServer {
             ack?.({ error: 'Clarification is not pending in this room' })
             return
         }
-        const response = typeof data.response === 'string' ? data.response : String(data.response ?? '')
+        const answers = normalizeClarifyAnswers(data.answers)
+        const outcome = normalizeClarifyOutcome(data.outcome)
+        const response = legacyClarifyResponse({
+            response: typeof data.response === 'string' ? data.response : undefined,
+            answers,
+            outcome,
+        })
+        const structured = answers || outcome
+            ? { ...(answers ? { answers } : {}), ...(outcome ? { outcome } : {}) }
+            : response
         const remoteExecutor = this.agentClients.getAgents(roomId).find(agent =>
             agent.name === pendingRoute.agentName && typeof agent.respondClarify === 'function'
         )
         if (remoteExecutor?.respondClarify) {
             try {
-                const resolved = await remoteExecutor.respondClarify(data.clarify_id, response)
+                const resolved = await remoteExecutor.respondClarify(data.clarify_id, structured)
                 if (resolved) {
                     this.takePendingClarifyRoute(routeKey)
                     ack?.({ ok: true, resolved: true })
@@ -5572,7 +5594,7 @@ export class GroupChatServer {
             return
         }
         try {
-            const result = await createGroupPrimaryAgentBridge().clarifyRespond(data.clarify_id, response)
+            const result = await createGroupPrimaryAgentBridge().clarifyRespond(data.clarify_id, structured)
             const resolved = Boolean((result as any)?.resolved)
             if (resolved) this.takePendingClarifyRoute(routeKey)
             ack?.({ ok: true, resolved })

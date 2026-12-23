@@ -9,6 +9,13 @@ import { config } from '../../public/config'
 import { groupAgentSocketAuth, normalizeCloudAgentMachineId } from './cloud-agent-auth'
 import { logger } from '../../public/logging'
 import {
+  legacyClarifyResponse,
+  normalizeClarifyAnswers,
+  normalizeClarifyOutcome,
+  normalizeClarifyQuestions,
+  type ClarifySubmitPayload,
+} from '../../public/clarify'
+import {
   createGroupPrimaryAgentBridge,
   respondToGroupEkkoClarification,
   respondToGroupEkkoToolApproval,
@@ -974,16 +981,19 @@ class RelayGroupAgentExecutor implements GroupAgentExecutor {
     })
   }
 
-  respondClarify(clarifyId: string, response: string): Promise<boolean> {
+  respondClarify(clarifyId: string, response: string | ClarifySubmitPayload): Promise<boolean> {
     if (!this.connected) return Promise.reject(relayError('Remote Agent is offline', 'GROUP_AGENT_OFFLINE'))
     const remoteClarifyId = this.pendingRun?.clarifyIds.get(clarifyId)
     if (!remoteClarifyId) return Promise.reject(relayError('Remote clarification is no longer pending'))
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(relayError('Remote clarification response timed out')), RELAY_ACCEPT_TIMEOUT_MS)
-      this.relaySocket.emit('clarify.respond', {
-        clarifyId: remoteClarifyId,
-        response: String(response).slice(0, 20_000),
-      }, (result: { resolved?: boolean; error?: string }) => {
+      const payload = typeof response === 'string'
+        ? { response: response.slice(0, 20_000) }
+        : {
+            ...(response.answers ? { answers: response.answers } : {}),
+            ...(response.outcome ? { outcome: response.outcome } : {}),
+          }
+      this.relaySocket.emit('clarify.respond', { clarifyId: remoteClarifyId, ...payload }, (result: { resolved?: boolean; error?: string }) => {
         clearTimeout(timer)
         if (result?.error) reject(relayError(result.error))
         else resolve(result?.resolved === true)
@@ -1046,11 +1056,26 @@ class RelayGroupAgentExecutor implements GroupAgentExecutor {
   }
 
   private sanitizeClarifyEvent(data: Record<string, unknown>): Record<string, unknown> {
+    const questions = normalizeClarifyQuestions(data.questions)
+      .slice(0, 5)
+      .map(question => ({
+        qid: question.qid.slice(0, 100),
+        question: question.question.slice(0, 20_000),
+        choices: question.choices
+          ? question.choices.map(choice => choice.slice(0, 2_000)).slice(0, 20)
+          : null,
+        choices_offered: question.choices_offered
+          ? question.choices_offered.map(choice => choice.slice(0, 2_000)).slice(0, 20)
+          : null,
+        multi_select: question.multi_select,
+      }))
     return {
       question: String(data.question || '').slice(0, 20_000),
       choices: Array.isArray(data.choices)
         ? data.choices.map(choice => String(choice).slice(0, 2_000)).slice(0, 20)
         : null,
+      ...(questions.length ? { questions } : {}),
+      ...(typeof data.multi_select === 'boolean' ? { multi_select: data.multi_select } : {}),
       initial_response: String(data.initial_response || '').slice(0, 20_000),
       response_mode: ['select', 'input', 'editor'].includes(String(data.response_mode || ''))
         ? String(data.response_mode)
@@ -1723,18 +1748,33 @@ class OutboundRelayConnection {
     )
     socket.on(
       'clarify.respond',
-      async (data: { clarifyId?: string; response?: string }, ack?: (response: Record<string, unknown>) => void) => {
+      async (data: {
+        clarifyId?: string
+        response?: string
+        answers?: Record<string, unknown>
+        outcome?: string
+      }, ack?: (response: Record<string, unknown>) => void) => {
         const sessionId = this.activeRequest && this.runner?.getActiveSessionId(this.activeRequest.room.id)
         if (!sessionId || !data?.clarifyId) {
           ack?.({ error: 'Clarification is not pending for an active remote run' })
           return
         }
+        const answers = normalizeClarifyAnswers(data.answers)
+        const outcome = normalizeClarifyOutcome(data.outcome)
+        const response = legacyClarifyResponse({
+          response: typeof data.response === 'string' ? data.response : undefined,
+          answers,
+          outcome,
+        })
+        const structured = answers || outcome
+          ? { ...(answers ? { answers } : {}), ...(outcome ? { outcome } : {}) }
+          : response
         try {
           if (this.link.agent.agent === 'ekko') {
-            const result = respondToGroupEkkoClarification(sessionId, data.clarifyId, data.response || '')
+            const result = respondToGroupEkkoClarification(sessionId, data.clarifyId, response)
             ack?.({ resolved: Boolean(result?.resolved) })
           } else {
-            const result = await createGroupPrimaryAgentBridge().clarifyRespond(data.clarifyId, data.response || '')
+            const result = await createGroupPrimaryAgentBridge().clarifyRespond(data.clarifyId, structured)
             ack?.({ resolved: Boolean((result as any)?.resolved) })
           }
         } catch (error) {

@@ -327,6 +327,20 @@ describe('chat run webhooks', () => {
       { event: 'approval.requested', payload: { run_id: 'run-1', approval_id: 'approval-1', tool: 'shell', choices: ['allow', 'deny'], command: 'secret command' } },
       { event: 'approval.resolved', payload: { run_id: 'run-1', approval_id: 'approval-1', choice: 'deny', resolved: true } },
       { event: 'clarify.requested', payload: { run_id: 'run-1', clarify_id: 'clarify-1', choices: ['A', 'B'], question: 'secret question' } },
+      {
+        event: 'clarify.requested',
+        payload: {
+          run_id: 'run-1',
+          clarify_id: 'clarify-batch',
+          questions: [{
+            qid: 'q0',
+            question: 'secret batch question',
+            choices: ['A (Recommended)', 'B'],
+            choices_offered: ['A', 'B'],
+            multi_select: false,
+          }],
+        },
+      },
       { event: 'clarify.resolved', payload: { run_id: 'run-1', clarify_id: 'clarify-1', resolved: true } },
     ]
     for (const input of inputs) {
@@ -344,6 +358,7 @@ describe('chat run webhooks', () => {
       'chat.approval.requested',
       'chat.approval.resolved',
       'chat.clarification.requested',
+      'chat.clarification.requested',
       'chat.clarification.resolved',
     ])
     expect(normalized[0]).toMatchObject({
@@ -359,7 +374,16 @@ describe('chat run webhooks', () => {
     expect(JSON.stringify(normalized[3])).not.toContain('/secret')
     expect(JSON.stringify(normalized[4])).not.toContain('secret file contents')
     expect(JSON.stringify(normalized[6])).not.toContain('secret command')
+    expect(normalized[8]).toMatchObject({
+      subject: { clarification_id: 'clarify-1' },
+      summary: { choices: ['A', 'B'] },
+    })
     expect(JSON.stringify(normalized[8])).not.toContain('secret question')
+    expect(normalized[9]).toMatchObject({
+      subject: { clarification_id: 'clarify-batch' },
+      summary: { choices: ['A (Recommended)', 'B'] },
+    })
+    expect(JSON.stringify(normalized[9])).not.toContain('secret batch question')
     enqueue.mockRestore()
   })
 

@@ -54,6 +54,7 @@ import { observeRunChatPetEvent } from '../../public/pet-events'
 import { completeWorkspaceRunCheckpoint, startWorkspaceRunCheckpoint } from './workspace-diff-tracker'
 import { resolveAuthorizedProviderRuntimeCredentials } from '../../public/authorized-provider-runtime'
 import { saveEnvValueForProfile } from '../../public/profile-config'
+import { clarifyQuestionsFromEvent } from '../../public/clarify'
 
 const BRIDGE_USAGE_FLUSH_DELAY_MS = 200
 const BRIDGE_TITLE_EVENT_POLL_INTERVAL_MS = 500
@@ -1565,12 +1566,18 @@ async function applyBridgeChunkAsync(
       emit('approval.resolved', payload)
     } else if (evType === 'clarify.requested') {
       const requestedAt = Date.now()
+      const questions = clarifyQuestionsFromEvent(ev as Record<string, unknown>)
       const payload = {
         event: 'clarify.requested',
         run_id: chunk.run_id,
         clarify_id: ev.clarify_id,
         question: ev.question,
         choices: Array.isArray(ev.choices) ? ev.choices : null,
+        ...(Array.isArray(ev.questions) && questions.length ? { questions } : {}),
+        ...(typeof ev.multi_select === 'boolean' ? { multi_select: ev.multi_select } : {}),
+        ...(typeof ev.initial_response === 'string' ? { initial_response: ev.initial_response } : {}),
+        ...(typeof ev.response_mode === 'string' ? { response_mode: ev.response_mode } : {}),
+        ...(typeof ev.source === 'string' ? { source: ev.source } : {}),
         timeout_ms: ev.timeout_ms,
         remaining_timeout_ms: ev.timeout_ms,
         requested_at: requestedAt,

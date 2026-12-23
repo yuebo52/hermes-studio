@@ -165,6 +165,16 @@ function preview(value: unknown): string {
   return `${normalized.slice(0, MAX_PREVIEW_LENGTH - 1)}…`
 }
 
+function firstClarifyQuestion(value: unknown): string {
+  if (!Array.isArray(value)) return ''
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const question = text((item as Record<string, unknown>).question)
+    if (question) return question
+  }
+  return ''
+}
+
 export function formatSessionPushContent(
   agent: SessionPushAgent | string | undefined,
   event: SessionPushEvent,
@@ -183,7 +193,7 @@ function eventIdentity(event: SessionPushEvent, payload: Record<string, unknown>
     || text(payload.message_id)
     || text(payload.queue_id)
   if (id) return id
-  return preview(payload.question || payload.command || payload.description || payload.output || event)
+  return preview(payload.question || firstClarifyQuestion(payload.questions) || payload.command || payload.description || payload.output || event)
 }
 
 export class SessionPushNotifier {

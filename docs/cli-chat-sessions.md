@@ -459,7 +459,7 @@ Node 和 Python 使用本地 socket 的单行 JSON 协议。
 | `steer` | 给正在运行的 session 追加 steering instruction。 |
 | `command` | 执行 plan/goal/subgoal 等 bridge command。 |
 | `approval_respond` | 响应工具审批。 |
-| `clarify_respond` | 响应澄清请求。 |
+| `clarify_respond` | 响应澄清请求，支持旧版 `response` 字符串或结构化 `answers` + `outcome`。 |
 | `compression_respond` | Node 完成本地压缩后把压缩结果交还给 bridge。 |
 | `goal_evaluate` / `goal_pause` | goal continuation 的状态评估和暂停。 |
 | `status` | 查询 bridge session 状态。 |
@@ -665,35 +665,62 @@ Python bridge 会：
 
 澄清请求和审批类似，但用于 agent 主动问用户问题。
 
-Bridge event：
+Hermes PR #127760 之后，Bridge 统一发送 `questions` 数组（1–5 题），每题包含稳定的
+`qid`、`question`、`choices`、`choices_offered` 和 `multi_select`：
 
 ```json
 {
   "event": "clarify.requested",
   "clarify_id": "...",
-  "question": "...",
-  "choices": ["..."],
-  "timeout_ms": 60000
+  "questions": [
+    {
+      "qid": "q0",
+      "question": "性别是？",
+      "choices": ["男 (Recommended)", "女"],
+      "choices_offered": ["男", "女"],
+      "multi_select": false
+    },
+    {
+      "qid": "q1",
+      "question": "生日是？",
+      "choices": null,
+      "choices_offered": null,
+      "multi_select": false
+    }
+  ],
+  "question": "性别是？",
+  "choices": ["男 (Recommended)", "女"],
+  "multi_select": false,
+  "timeout_ms": 300000
 }
 ```
 
-前端显示澄清 UI，并发送：
+顶层 `question` / `choices` / `multi_select` 仅为旧单题客户端保留；新客户端始终渲染
+`questions`，并提交结构化结果：
 
 ```ts
 socket.emit("clarify.respond", {
   session_id,
   clarify_id,
-  response
+  answers: {
+    q0: "男 (Recommended)",
+    q1: "1990-05-01"
+  },
+  outcome: "submitted" // submitted | cancelled | timed_out | undelivered
 })
 ```
 
-服务端转发到：
+`answers[qid]` 可以是字符串、多选字符串数组或 `null`（跳过该题）。缺少某个 qid 表示
+未回答。服务端转发到：
 
 ```ts
-bridge.clarifyRespond(clarifyId, response)
+bridge.clarifyRespond(clarifyId, { answers, outcome })
 ```
 
-然后通过 `clarify.resolved` 清理 UI 状态。
+Python Bridge 对新 Hermes runtime 返回 `{"answers": ..., "outcome": ...}`；对旧
+Hermes runtime（0.20.6 单题 callback）继续返回字符串，并将 `cancelled` 映射为空响应。
+旧客户端仍可发送 `response` 字符串，服务端按旧格式转发。随后通过 `clarify.resolved`
+清理 UI 状态。
 
 ## 16. Slash Commands
 

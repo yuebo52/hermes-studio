@@ -81,6 +81,16 @@ function stringChoices(value: unknown): string[] | undefined {
   return choices.length > 0 ? choices : undefined
 }
 
+function clarifyChoices(payload: Record<string, unknown>): string[] | undefined {
+  const direct = stringChoices(payload.choices)
+  if (direct) return direct
+  if (!Array.isArray(payload.questions)) return undefined
+  const first = payload.questions.find(item =>
+    item && typeof item === 'object' && !Array.isArray(item)
+  ) as Record<string, unknown> | undefined
+  return stringChoices(first?.choices) || stringChoices(first?.choices_offered)
+}
+
 function occurredAt(value: unknown): string {
   const timestamp = Number(value)
   if (!Number.isFinite(timestamp) || timestamp <= 0) return new Date().toISOString()
@@ -145,9 +155,11 @@ export function observeChatRunWebhookEvent(input: ObserveChatRunWebhookEventInpu
       tool_name: toolName || undefined,
       queue_length: positiveNumber(payload.queue_length),
       choice: input.event === 'approval.resolved' ? stringValue(payload.choice) || undefined : undefined,
-      choices: input.event === 'approval.requested' || input.event === 'clarify.requested'
+      choices: input.event === 'approval.requested'
         ? stringChoices(payload.choices)
-        : undefined,
+        : input.event === 'clarify.requested'
+          ? clarifyChoices(payload)
+          : undefined,
       resolved: typeof payload.resolved === 'boolean' ? payload.resolved : undefined,
       allow_permanent: typeof payload.allow_permanent === 'boolean' ? payload.allow_permanent : undefined,
       input_tokens: positiveNumber(payload.inputTokens ?? usageValue(payload, 'input_tokens')),
