@@ -82,6 +82,7 @@ RUN if [ -x /opt/hermes/.venv/bin/python ]; then \
 ENV NODE_ENV=production
 ENV HOME=/home/agent
 ENV HERMES_HOME=/home/agent/.hermes
+ENV HERMES_WRITE_SAFE_ROOT=/home/agent/.hermes:/opt/data
 ENV HERMES_WEB_UI_MANAGED_GATEWAY=1
 # Keep runtime-installed coding agent CLIs in the existing Studio data volume.
 ENV NPM_CONFIG_PREFIX=/home/agent/.hermes-web-ui/coding-agent/npm

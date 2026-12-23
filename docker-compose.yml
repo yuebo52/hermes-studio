@@ -19,6 +19,7 @@ services:
     environment:
       - PORT=${PORT:-6060}
       - HERMES_HOME=/home/agent/.hermes
+      - HERMES_WRITE_SAFE_ROOT=/home/agent/.hermes:/opt/data
       - HERMES_BIN=/opt/hermes/.venv/bin/hermes
       - HERMES_WEB_UI_MANAGED_GATEWAY=1
       - HERMES_WEB_UI_AUTH_JWT_EXPIRES_IN=${HERMES_WEB_UI_AUTH_JWT_EXPIRES_IN:-30d}

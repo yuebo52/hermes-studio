@@ -44,6 +44,7 @@ All key runtime settings are configured from compose variables.
 | `HERMES_AGENT_IMAGE` | `nousresearch/hermes-agent:latest` | Hermes Agent base image (used only during build) |
 | `WEBUI_IMAGE` | `hermes-web-ui-local:latest` | Web UI image (set to `ekkoye8888/hermes-web-ui` to use pre-built) |
 | `HERMES_DATA_DIR` | `./hermes_data` | Hermes runtime data directory |
+| `HERMES_WRITE_SAFE_ROOT` | `/home/agent/.hermes:/opt/data` | Directory prefixes Hermes Agent may write to; multiple paths are separated by `:` on Linux. Must include the mounted Hermes data directory. |
 
 Override variables directly from shell:
 
