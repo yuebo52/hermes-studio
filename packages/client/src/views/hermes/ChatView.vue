@@ -65,15 +65,23 @@ async function applyRouteProfile() {
 onMounted(async () => {
   chatStore.setRuntimeMode('default')
   appStore.loadModels()
-  // 先加载 profile，确保缓存 key 使用正确的 profile name；同时预取显示设置，
-  // 让聊天完成提示音不依赖用户先打开 Settings 页面。
-  await Promise.all([
+  void settingsStore.fetchSettings()
+  if (routeProfile.value) {
+    await profilesStore.fetchProfiles()
+    chatStore.validateSessionProfileFilter(profilesStore.profiles.map(profile => profile.name))
+    await applyRouteProfile()
+    await loadRouteSession()
+    return
+  }
+  const initialFilter = chatStore.sessionProfileFilter
+  const [,] = await Promise.all([
     profilesStore.fetchProfiles(),
-    settingsStore.fetchSettings(),
+    loadRouteSession(),
   ])
   chatStore.validateSessionProfileFilter(profilesStore.profiles.map(profile => profile.name))
-  await applyRouteProfile()
-  await loadRouteSession()
+  if (chatStore.sessionProfileFilter !== initialFilter) {
+    await loadRouteSession()
+  }
 })
 
 watch([routeSessionId, routeProfile], async ([sessionId]) => {

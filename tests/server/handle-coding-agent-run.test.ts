@@ -527,4 +527,54 @@ describe('handleCodingAgentRun', () => {
     expect(startCodingAgentRunMock).not.toHaveBeenCalled()
   })
 
+  it('emits session.workspace.updated after starting a coding agent session with a workspace', async () => {
+    managerMock.runIdForSession.mockReturnValue(undefined)
+    startCodingAgentRunMock.mockResolvedValue({ agentSessionId: 'agent-session-ws' })
+    sendCodingAgentRunInputMock.mockResolvedValue({ runId: 'agent-session-ws' })
+    getSessionMock.mockReturnValue({ id: 'session-ws', workspace: '/opt/data/workspaces/demo' })
+
+    const { handleCodingAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-coding-agent-run')
+    const roomEmit = vi.fn()
+    const nsp = {
+      to: vi.fn(() => ({ emit: roomEmit })),
+      adapter: { rooms: new Map([['session:session-ws', new Set(['sock-1'])]]) },
+    }
+    const socket = { join: vi.fn(), emit: vi.fn(), connected: true }
+    const sessions = new Map([['session-ws', { messages: [], events: [], queue: [], isWorking: false }]])
+
+    await handleCodingAgentRun(nsp as any, socket as any, {
+      session_id: 'session-ws',
+      coding_agent_id: 'codex',
+      input: 'inspect files',
+      workspace: '/opt/data/workspaces/demo',
+    }, 'default', sessions as any)
+
+    expect(nsp.to).toHaveBeenCalledWith('session:session-ws')
+    expect(roomEmit).toHaveBeenCalledWith('session.workspace.updated', expect.objectContaining({
+      event: 'session.workspace.updated',
+      session_id: 'session-ws',
+      workspace: '/opt/data/workspaces/demo',
+    }))
+    expect(socket.emit).not.toHaveBeenCalledWith('session.workspace.updated', expect.anything())
+
+    // Falls back to socket.emit when room is empty
+    const emptyNsp = {
+      to: vi.fn(() => ({ emit: vi.fn() })),
+      adapter: { rooms: new Map() },
+    }
+    const fallbackSocket = { join: vi.fn(), emit: vi.fn(), connected: true }
+    await handleCodingAgentRun(emptyNsp as any, fallbackSocket as any, {
+      session_id: 'session-ws',
+      coding_agent_id: 'codex',
+      input: 'inspect again',
+      workspace: '/opt/data/workspaces/demo',
+    }, 'default', sessions as any)
+
+    expect(fallbackSocket.emit).toHaveBeenCalledWith('session.workspace.updated', expect.objectContaining({
+      event: 'session.workspace.updated',
+      session_id: 'session-ws',
+      workspace: '/opt/data/workspaces/demo',
+    }))
+  })
+
 })

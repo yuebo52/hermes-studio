@@ -40,28 +40,38 @@ async function load() {
 const ctx = () => ({ query: { profile: 'default' }, body: undefined as any })
 
 describe('OpenCode Free provider discovery', () => {
-  it('shows the loading entry immediately without waiting for network or modifying the default', async () => {
-    const { getAvailable } = await load()
+  it('does not include opencode-free by default when another provider or no provider is configured', async () => {
+    const { getAvailable, writeProviderModelCatalogEntry } = await load()
+    await writeProviderModelCatalogEntry({ provider: 'opencode-free', label: 'OpenCode Free', base_url: 'https://opencode.ai/zen/v1', models: ['mimo-v2.5-free'], source: 'live' })
+    status.mockReturnValue('ready')
     const request = ctx()
     await getAvailable(request)
-    expect(request.body.groups).toContainEqual(expect.objectContaining({ provider: 'opencode-free', api_key: '', models: [], catalog_status: 'loading' }))
+    expect(request.body.groups.some((group: any) => group.provider === 'opencode-free')).toBe(false)
     expect(request.body.default_provider).toBe('deepseek')
     expect(request.body.default).toBe('deepseek-chat')
     expect(fetch).not.toHaveBeenCalled()
     expect(readFileSync(join(home, 'config.yaml'), 'utf8')).toBe(initialConfig)
+
+    writeFileSync(join(home, 'config.yaml'), '')
+    const emptyRequest = ctx()
+    await getAvailable(emptyRequest)
+    expect(emptyRequest.body.groups.some((group: any) => group.provider === 'opencode-free')).toBe(false)
   })
 
-  it('uses the public cache during a failed refresh and filters out paid models', async () => {
+  it('uses the public cache and filters out paid models when opencode-free is explicitly configured', async () => {
+    const explicitConfig = 'model:\n  provider: opencode-free\n  default: mimo-v2.5-free\n'
+    writeFileSync(join(home, 'config.yaml'), explicitConfig)
     const { getAvailable, writeProviderModelCatalogEntry } = await load()
     await writeProviderModelCatalogEntry({ provider: 'opencode-free', label: 'OpenCode Free', base_url: 'https://opencode.ai/zen/v1', models: ['mimo-v2.5-free', 'paid-model'], source: 'live' })
     status.mockReturnValue('error')
     const request = ctx()
     await getAvailable(request)
     expect(request.body.groups).toContainEqual(expect.objectContaining({ provider: 'opencode-free', models: ['mimo-v2.5-free'], catalog_status: 'error' }))
-    expect(request.body.default_provider).toBe('deepseek')
+    expect(request.body.default_provider).toBe('opencode-free')
   })
 
-  it('keeps the entry but disables models when Hermes lacks the provider', async () => {
+  it('keeps the entry but disables models when explicitly configured and Hermes lacks the provider', async () => {
+    writeFileSync(join(home, 'config.yaml'), 'model:\n  provider: opencode-free\n  default: mimo-v2.5-free\n')
     const { getAvailable, writeProviderModelCatalogEntry } = await load()
     await writeProviderModelCatalogEntry({ provider: 'opencode-free', label: 'OpenCode Free', base_url: 'https://opencode.ai/zen/v1', models: ['mimo-v2.5-free'], source: 'live' })
     status.mockReturnValue('unsupported')

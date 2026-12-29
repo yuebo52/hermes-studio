@@ -468,10 +468,14 @@ async function buildAvailableForProfile(
 
   for (const [providerKey, envMapping] of Object.entries(PROVIDER_ENV_MAP)) {
     if (providerKey === OPENCODE_FREE_PROVIDER) {
+      if (currentDefaultProvider.toLowerCase() !== OPENCODE_FREE_PROVIDER) continue
       const freeStatus = getOpenCodeFreeStatus()
-      const models = freeStatus === 'unsupported' ? [] : resolveProviderCatalogModels(
+      const catalogModels = freeStatus === 'unsupported' ? [] : resolveProviderCatalogModels(
         modelCatalogCache, providerKey, OPENCODE_FREE_BASE_URL, [],
       ).filter(isOpenCodeFreeModel)
+      const models = freeStatus === 'unsupported'
+        ? []
+        : includeConfiguredDefaultModel(providerKey, catalogModels, currentDefault, currentDefaultProvider)
       addGroup(providerKey, 'OpenCode Free', OPENCODE_FREE_BASE_URL, models, '', true)
       const group = groups.find(item => item.provider === providerKey)
       if (group) group.catalog_status = freeStatus

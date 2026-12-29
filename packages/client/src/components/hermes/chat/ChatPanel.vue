@@ -43,7 +43,7 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provi
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { copyToClipboard } from "@/utils/clipboard";
-import FolderPicker from "./FolderPicker.vue";
+import WorkspaceSelect from "./WorkspaceSelect.vue";
 import ChatInput from "./ChatInput.vue";
 import RealtimeVoiceStage from "./RealtimeVoiceStage.vue";
 import ConversationMonitorPane from "./ConversationMonitorPane.vue";
@@ -800,8 +800,9 @@ async function loadSessionCategories() {
     try {
       sessionCategories.value = await fetchSessionCategories();
       sessionCategoriesLoadFailed.value = false;
-    } catch {
+    } catch (err) {
       sessionCategoriesLoadFailed.value = true;
+      console.error("Failed to load session categories:", err);
       message.error(t("chat.categoryLoadFailed"));
     } finally {
       sessionCategoriesLoaded.value = true;
@@ -851,6 +852,7 @@ const newChatBaseUrl = ref<string>("");
 const newChatApiKey = ref<string>("");
 const newChatApiMode = ref<CodingAgentApiMode>("codex_responses");
 const newChatWorkspace = ref("");
+const newChatWorkspaceSelectRef = ref<InstanceType<typeof WorkspaceSelect> | null>(null);
 const newChatAgentPreset = ref<string>();
 const newChatPresetReady = ref(false);
 const newChatCategoryId = ref<number | null>(null);
@@ -906,7 +908,7 @@ async function handleNewChatCategoryChange(value: string | number | null) {
   }
 }
 
-// Default workspace feature (multiple defaults supported)
+// Default workspace feature (single default persisted via useDefaultWorkspace)
 const defaultWorkspaces = ref<string[]>([]);
 const recentWorkspaces = ref<Array<{ path: string; lastUsed: number; useCount: number }>>([]);
 let workspaceComposable: ReturnType<typeof useDefaultWorkspace> | null = null;
@@ -921,35 +923,13 @@ function handleToggleDefaultWorkspace() {
   if (!workspaceComposable) return;
   const currentPath = newChatWorkspace.value;
   if (!currentPath) return;
-  
-  const isDefault = defaultWorkspaces.value.includes(currentPath);
-  if (isDefault) {
-    workspaceComposable.removeDefaultWorkspace(currentPath);
-    defaultWorkspaces.value = defaultWorkspaces.value.filter(p => p !== currentPath);
+
+  if (defaultWorkspaces.value.includes(currentPath)) {
+    workspaceComposable.saveDefaultWorkspaces([]);
+    defaultWorkspaces.value = [];
   } else {
-    workspaceComposable.addDefaultWorkspace(currentPath);
-    defaultWorkspaces.value = [...defaultWorkspaces.value, currentPath];
-  }
-}
-
-function handleSelectRecentWorkspace(path: string) {
-  newChatWorkspace.value = path;
-}
-
-function handleSelectDefaultWorkspace(path: string) {
-  newChatWorkspace.value = path;
-  showDefaultWorkspaceMenu.value = false;
-}
-
-function handleTogglePinRecent(path: string) {
-  if (!workspaceComposable) return;
-  const isDefault = defaultWorkspaces.value.includes(path);
-  if (isDefault) {
-    workspaceComposable.removeDefaultWorkspace(path);
-    defaultWorkspaces.value = defaultWorkspaces.value.filter(p => p !== path);
-  } else {
-    workspaceComposable.addDefaultWorkspace(path);
-    defaultWorkspaces.value = [...defaultWorkspaces.value, path];
+    workspaceComposable.saveDefaultWorkspaces([currentPath]);
+    defaultWorkspaces.value = [currentPath];
   }
 }
 
@@ -957,17 +937,9 @@ const isCurrentWorkspaceDefault = computed(() => {
   return Boolean(newChatWorkspace.value && defaultWorkspaces.value.includes(newChatWorkspace.value));
 });
 
-const showDefaultWorkspaceMenu = ref(false);
-
-function getFolderName(path: string | null): string {
-  if (!path) return '';
-  const parts = path.split('/');
-  return parts[parts.length - 1] || path;
-}
-
 const mostRecentDefaultWorkspace = computed(() => {
   if (defaultWorkspaces.value.length === 0) return null;
-  
+
   // 从最近使用记录中找第一个默认工作区
   const recent = [...recentWorkspaces.value].sort((a, b) => b.lastUsed - a.lastUsed);
   for (const entry of recent) {
@@ -975,28 +947,9 @@ const mostRecentDefaultWorkspace = computed(() => {
       return entry.path;
     }
   }
-  
+
   // 如果没有使用记录，返回第一个默认工作区
   return defaultWorkspaces.value[0];
-});
-
-// 动态计算可见的工作区数量（根据容器宽度）
-const visibleDefaultWorkspaces = computed(() => {
-  if (defaultWorkspaces.value.length === 0) return [];
-  
-  // 简单策略：前2个总是可见，其余通过"更多"菜单
-  // 未来可以根据实际容器宽度动态调整
-  const maxVisible = Math.min(2, defaultWorkspaces.value.length);
-  return defaultWorkspaces.value.slice(0, maxVisible);
-});
-
-const hasHiddenDefaults = computed(() => {
-  return defaultWorkspaces.value.length > visibleDefaultWorkspaces.value.length;
-});
-
-const hiddenDefaultWorkspaces = computed(() => {
-  const visible = new Set(visibleDefaultWorkspaces.value);
-  return defaultWorkspaces.value.filter(ws => !visible.has(ws));
 });
 
 const newChatAgentOptions = computed(() => [
@@ -1286,6 +1239,7 @@ async function openNewChatModal() {
     
     // Initialize workspace composable and load defaults
     initWorkspaceComposable(newChatProfile.value);
+    void newChatWorkspaceSelectRef.value?.refresh();
     
     // Auto-fill most recent default workspace if available
     if (mostRecentDefaultWorkspace.value) {
@@ -2063,6 +2017,9 @@ const workspaceSessionId = ref<string | null>(null);
 function openActiveSessionWorkspace() {
   const session = chatStore.activeSession;
   if (!session?.id) return;
+  if (!workspaceComposable) {
+    initWorkspaceComposable(profilesStore.activeProfileName || "default");
+  }
   workspaceSessionId.value = session.id;
   workspaceValue.value = session.workspace || "";
   showWorkspaceModal.value = true;
@@ -2792,7 +2749,10 @@ async function handleSessionModelCustomSubmit() {
       style="width: 520px"
       @positive-click="handleWorkspaceConfirm"
     >
-      <FolderPicker v-model="workspaceValue" />
+      <WorkspaceSelect
+        v-model="workspaceValue"
+        :recent-workspaces="recentWorkspaces"
+      />
     </NModal>
 
     <NModal
@@ -3099,75 +3059,15 @@ async function handleSessionModelCustomSubmit() {
                 {{ t("chat.workspaceDefaultTooltip") }}
               </NTooltip>
             </span>
-            <!-- Default workspace chips -->
-            <div v-if="defaultWorkspaces.length > 0" class="default-workspace-chips">
-              <span class="default-workspace-label">{{ t("chat.defaultWorkspace") }}:</span>
-              <div class="workspace-chips-container">
-                <template v-for="(ws, index) in visibleDefaultWorkspaces" :key="ws">
-                  <div
-                    class="workspace-chip"
-                    :class="{ active: newChatWorkspace === ws }"
-                    @click="handleSelectDefaultWorkspace(ws)"
-                    :title="ws"
-                  >
-                    {{ getFolderName(ws) }}
-                  </div>
-                  <span v-if="index < visibleDefaultWorkspaces.length - 1 || hasHiddenDefaults" class="workspace-chip-separator">/</span>
-                </template>
-                <div v-if="hasHiddenDefaults" class="workspace-chip-dropdown">
-                  <button class="workspace-chip-more" @click="showDefaultWorkspaceMenu = !showDefaultWorkspaceMenu">
-                    {{ t("chat.more") }} ▼
-                  </button>
-                  <div v-if="showDefaultWorkspaceMenu" class="workspace-dropdown-menu">
-                    <div
-                      v-for="ws in hiddenDefaultWorkspaces"
-                      :key="ws"
-                      class="workspace-dropdown-item"
-                      @click="handleSelectDefaultWorkspace(ws)"
-                      :title="ws"
-                    >
-                      {{ getFolderName(ws) }}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <FolderPicker
+            <WorkspaceSelect
+              ref="newChatWorkspaceSelectRef"
               v-model="newChatWorkspace"
-              show-favorite
-              :favorite="isCurrentWorkspaceDefault"
-              :favorite-disabled="!newChatWorkspace"
-              :favorite-title="isCurrentWorkspaceDefault ? t('chat.workspaceUnpin') : t('chat.workspacePin')"
-              @toggle-favorite="handleToggleDefaultWorkspace"
+              :recent-workspaces="recentWorkspaces"
+              show-default-toggle
+              :is-default="isCurrentWorkspaceDefault"
+              :disabled="newChatLoading"
+              @toggle-default="handleToggleDefaultWorkspace"
             />
-            <div v-if="recentWorkspaces.length > 0" class="recent-workspaces">
-              <span class="recent-workspaces-label">{{ t("chat.workspaceRecent") }}:</span>
-              <div class="recent-workspaces-chips">
-                <NButton
-                  v-for="ws in recentWorkspaces"
-                  :key="ws.path"
-                  size="tiny"
-                  :type="ws.path === newChatWorkspace ? 'primary' : 'default'"
-                  @click="handleSelectRecentWorkspace(ws.path)"
-                >
-                  <template #icon>
-                    <span
-                      v-if="defaultWorkspaces.includes(ws.path)"
-                      class="recent-pin-icon"
-                      @click.stop="handleTogglePinRecent(ws.path)"
-                      :title="t('chat.workspaceUnpin')"
-                    >★</span>
-                    <span
-                      v-else
-                      class="recent-pin-icon"
-                      @click.stop="handleTogglePinRecent(ws.path)"
-                      :title="t('chat.workspacePin')"
-                    >☆</span>
-                  </template>
-                  {{ getFolderName(ws.path) }}
-                </NButton>
-              </div>
-            </div>
           </div>
         </div>
         <template #footer>
@@ -4564,117 +4464,6 @@ async function handleSessionModelCustomSubmit() {
   }
 }
 
-/* ── Default Workspace Feature ─────────────────────────────────── */
-
-.default-workspace-chips {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.default-workspace-label {
-  font-size: 13px;
-  color: var(--n-text-color-3);
-  flex-shrink: 0;
-}
-
-.workspace-chips-container {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: nowrap;
-  position: relative;
-}
-
-.workspace-chip {
-  padding: 4px 12px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s;
-  white-space: nowrap;
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.workspace-chip:hover {
-  background: rgba(var(--accent-primary-rgb), 0.06);
-  border-color: var(--accent-muted);
-  color: var(--text-primary);
-}
-
-.workspace-chip.active {
-  background: rgba(var(--accent-primary-rgb), 0.12);
-  border-color: var(--accent-muted);
-  color: var(--accent-primary);
-  font-weight: 500;
-}
-
-.workspace-chip-separator {
-  color: var(--n-text-color-3);
-  font-size: 13px;
-  user-select: none;
-}
-
-.workspace-chip-dropdown {
-  position: relative;
-  display: inline-block;
-}
-
-.workspace-chip-more {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 12px;
-  font-size: 13px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s;
-  color: var(--text-secondary);
-}
-
-.workspace-chip-more:hover {
-  background: rgba(var(--accent-primary-rgb), 0.06);
-  border-color: var(--accent-muted);
-  color: var(--text-primary);
-}
-
-.workspace-dropdown-menu {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  margin-top: 4px;
-  min-width: 200px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-  z-index: 9999;
-  max-height: 300px;
-  overflow-y: auto;
-}
-
-.workspace-dropdown-item {
-  padding: 8px 12px;
-  cursor: pointer;
-  font-size: 13px;
-  transition: background 0.15s;
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.workspace-dropdown-item:hover {
-  background: var(--n-color-hover);
-}
-
 .workspace-default-badge {
   display: inline-block;
   margin-inline-start: 6px;
@@ -4686,34 +4475,5 @@ async function handleSessionModelCustomSubmit() {
   border: 1px solid rgba(245, 166, 35, 0.3);
   border-radius: 3px;
   vertical-align: middle;
-}
-
-.recent-workspaces {
-  margin-top: 8px;
-}
-
-.recent-workspaces-label {
-  display: block;
-  font-size: 11px;
-  color: $text-muted;
-  margin-bottom: 4px;
-}
-
-.recent-workspaces-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.recent-pin-icon {
-  font-size: 12px;
-  line-height: 1;
-  cursor: pointer;
-  color: $text-muted;
-  transition: color $transition-fast;
-
-  &:hover {
-    color: #f5a623;
-  }
 }
 </style>

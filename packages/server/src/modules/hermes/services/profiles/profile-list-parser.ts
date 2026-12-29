@@ -4,15 +4,15 @@ export interface ProfileListRuntimeInfo {
   alias?: string
 }
 
-const GATEWAY_STATUS_TOKENS = new Set([
+const EXPLICIT_GATEWAY_STATUS_TOKENS = new Set([
   'running',
   'stopped',
   'starting',
   'active',
   'stop',
-  '—',
-  '-',
 ])
+
+const PLACEHOLDER_TOKENS = new Set(['—', '-'])
 
 function normalizeProfileLine(line: string): { active: boolean; body: string } | null {
   const trimmed = line.trim()
@@ -38,11 +38,22 @@ function extractGatewayInfo(rest: string): { gatewayStatus?: string; alias?: str
   const parts = rest.split(/\s+/).filter(Boolean)
   for (let i = 0; i < parts.length; i += 1) {
     const token = parts[i]
-    if (GATEWAY_STATUS_TOKENS.has(token.toLowerCase())) {
+    if (EXPLICIT_GATEWAY_STATUS_TOKENS.has(token.toLowerCase())) {
       const alias = parts[i + 1]
       return {
         gatewayStatus: token,
-        alias: alias && alias !== '—' && alias !== '-' ? alias : undefined,
+        alias: alias && !PLACEHOLDER_TOKENS.has(alias) ? alias : undefined,
+      }
+    }
+  }
+  // Skip index 0 (Model column) so a placeholder model ("—") is never misread as the Gateway status.
+  for (let i = 1; i < parts.length; i += 1) {
+    const token = parts[i]
+    if (PLACEHOLDER_TOKENS.has(token)) {
+      const alias = parts[i + 1]
+      return {
+        gatewayStatus: token,
+        alias: alias && !PLACEHOLDER_TOKENS.has(alias) ? alias : undefined,
       }
     }
   }

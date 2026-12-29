@@ -216,8 +216,8 @@ describe("AppSidebar navigation", () => {
     expect(wrapper.text()).not.toContain("sidebar.devices");
   });
 
-  it("uses the regular update button to open Docker upgrade guidance", async () => {
-    mockAppStore.isDocker = true;
+  it.each([true, false])("does not render version upgrade UI (isDocker=%s)", (isDocker) => {
+    mockAppStore.isDocker = isDocker;
     mockAppStore.updateAvailable = true;
     mockAppStore.latestVersion = "0.6.29";
     const wrapper = mount(AppSidebar, {
@@ -231,20 +231,14 @@ describe("AppSidebar navigation", () => {
       },
     });
 
-    const button = wrapper.get(".update-btn:not(.version-management-btn)");
-    expect(button.classes()).not.toContain("docker-update-btn");
-    expect(button.text()).toContain("sidebar.updateVersion");
-
-    await button.trigger("click");
-
+    expect(wrapper.find(".update-btn").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("sidebar.updateVersion");
+    expect(wrapper.text()).not.toContain("sidebar.dockerUpdateGuide");
     expect(mockAppStore.doUpdate).not.toHaveBeenCalled();
-    expect(wrapper.text()).toContain("sidebar.dockerUpdateGuide");
   });
 
-  it("keeps the original npm update action outside Docker", async () => {
-    mockAppStore.isDocker = false;
-    mockAppStore.updateAvailable = true;
-    mockAppStore.latestVersion = "0.6.29";
+  it("shows only the plain version number without external links or changelog trigger", async () => {
+    mockAppStore.serverVersion = "0.7.24";
     const wrapper = mount(AppSidebar, {
       global: {
         stubs: {
@@ -256,11 +250,14 @@ describe("AppSidebar navigation", () => {
       },
     });
 
-    await wrapper
-      .get(".update-btn:not(.version-management-btn)")
-      .trigger("click");
+    const version = wrapper.get(".version-text");
+    expect(version.text()).toBe("v0.7.24");
+    expect(version.attributes("role")).toBeUndefined();
+    expect(version.attributes("tabindex")).toBeUndefined();
+    expect(wrapper.find('a[href*="github.com"]').exists()).toBe(false);
+    expect(wrapper.find('a[href*="ekkostudio.xyz"]').exists()).toBe(false);
 
-    expect(mockAppStore.doUpdate).toHaveBeenCalledOnce();
-    expect(wrapper.text()).not.toContain("sidebar.dockerUpdateGuide");
+    await version.trigger("click");
+    expect(wrapper.find(".changelog-list").exists()).toBe(false);
   });
 });

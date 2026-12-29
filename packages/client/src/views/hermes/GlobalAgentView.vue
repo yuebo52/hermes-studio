@@ -42,13 +42,23 @@ async function applyRouteProfile() {
 onMounted(async () => {
   chatStore.setRuntimeMode('global_agent')
   appStore.loadModels()
-  await Promise.all([
+  void settingsStore.fetchSettings()
+  if (routeProfile.value) {
+    await profilesStore.fetchProfiles()
+    chatStore.validateSessionProfileFilter(profilesStore.profiles.map(profile => profile.name))
+    await applyRouteProfile()
+    await loadRouteSession()
+    return
+  }
+  const initialFilter = chatStore.sessionProfileFilter
+  const [,] = await Promise.all([
     profilesStore.fetchProfiles(),
-    settingsStore.fetchSettings(),
+    loadRouteSession(),
   ])
   chatStore.validateSessionProfileFilter(profilesStore.profiles.map(profile => profile.name))
-  await applyRouteProfile()
-  await loadRouteSession()
+  if (chatStore.sessionProfileFilter !== initialFilter) {
+    await loadRouteSession()
+  }
 })
 
 onUnmounted(() => {

@@ -9,8 +9,27 @@ import { writeDshAcpAdapter } from './acp-adapter'
 const WEB_BACKEND_ROWS = new Set([
   'subagent-model-selection-settings', 'code-runtime', 'message-feedback',
   'workspace', 'session-reference', 'file-reference-local', 'session-stats',
-  'session-turn-outline', 'cordis-host-runner', 'agent-presets',
+  'session-turn-outline', 'cordis-host-runner', 'agent-presets', 'agent-preset-registry',
 ])
+
+export function dshBundlePatchPaths(pkg: any, bundleName: string): string[] {
+  const patch = pkg?.dsh?.bundle?.patch
+  if (typeof patch === 'string' && patch.trim()) return [patch]
+  if (Array.isArray(patch) && patch.length > 0 && patch.every((p: unknown) => typeof p === 'string' && p.trim())) return patch
+  throw new Error(`Web bundle ${bundleName} has no composition patch`)
+}
+
+export function hasDshPresetRegistry(layers: string[]): boolean {
+  for (const text of layers) {
+    const doc = dshPatchDocument(text)
+    for (const patch of (doc.contents as any).items) {
+      if (!isMap(patch)) continue
+      const candidates = [patch, ...(isSeq(patch.get('insert', true)) ? (patch.get('insert', true) as any).items : [])]
+      for (const row of candidates) if (isMap(row) && row.get('id') === 'agent-preset-registry') return true
+    }
+  }
+  return false
+}
 
 export async function optionalDshFile(path: string, fallback = '') {
   try { return await readFile(path, 'utf8') }
@@ -56,6 +75,7 @@ export async function prepareDshWebProfile(input: { command: string; sourceHome:
   const homePatch = await optionalDshFile(join(input.sourceHome, 'cordis.patch.yml'), '[]\n')
   const anchors = [installation, manifestPath]
   const layers: string[] = []
+  const webLayers: string[] = []
   const dependencies = new Map<string, string>()
   for (const name of new Set([...bundles, ...Object.keys(manifest.dependencies || {}), '@deepseek-ai/dsh-acp-app'])) {
     dependencies.set(name, await dshPackageDirectory(name, anchors))
@@ -63,8 +83,11 @@ export async function prepareDshWebProfile(input: { command: string; sourceHome:
   for (const name of bundles) {
     const directory = dependencies.get(name)!
     const pkg = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
-    if (typeof pkg.dsh?.bundle?.patch !== 'string') throw new Error(`Web bundle ${name} has no composition patch`)
-    layers.push(await readFile(join(directory, pkg.dsh.bundle.patch), 'utf8'))
+    for (const patchPath of dshBundlePatchPaths(pkg, name)) {
+      const text = await readFile(join(directory, patchPath), 'utf8')
+      layers.push(text)
+      if (name === '@deepseek-ai/dsh-web-app') webLayers.push(text)
+    }
   }
   const generation = createHash('sha256').update(JSON.stringify([installation, manifestText, profilePatch, homePatch, layers, [...dependencies]])).digest('hex').slice(0, 16)
   const profile = `studio-web-${generation}`
@@ -82,15 +105,20 @@ export async function prepareDshWebProfile(input: { command: string; sourceHome:
   await writeFile(join(directory, 'package.json'), JSON.stringify({ name: profile, version: '0.0.0', private: true,
     dsh: { profile: { bundles: [...bundles, '@deepseek-ai/dsh-acp-app'], patchReload: 'startup' } } }, null, 2))
   await writeFile(join(directory, 'cordis.patch.yml'), anchorDshPatch(profilePatch, join(sourceProfile, 'cordis.patch.yml')), { mode: 0o600 })
-  const webIndex = bundles.indexOf('@deepseek-ai/dsh-web-app')
-  const web = dshPatchDocument(layers[webIndex])
-  const disabled: string[] = []
-  for (const patch of (web.contents as any).items) {
-    if (!isMap(patch) || !isSeq(patch.get('insert', true))) continue
-    for (const row of (patch.get('insert', true) as any).items) {
-      if (isMap(row) && typeof row.get('id') === 'string' && !WEB_BACKEND_ROWS.has(String(row.get('id')))) disabled.push(String(row.get('id')))
+  const disabledSet = new Set<string>()
+  for (const webLayer of webLayers) {
+    const web = dshPatchDocument(webLayer)
+    for (const patch of (web.contents as any).items) {
+      if (!isMap(patch) || !isSeq(patch.get('insert', true))) continue
+      for (const row of (patch.get('insert', true) as any).items) {
+        if (isMap(row) && typeof row.get('id') === 'string' && !WEB_BACKEND_ROWS.has(String(row.get('id'))) && row.get('name') !== '@deepseek-ai/dsh-agent-preset') {
+          disabledSet.add(String(row.get('id')))
+        }
+      }
     }
   }
+  const disabled = [...disabledSet]
+  const usesRegistry = hasDshPresetRegistry(layers)
   const adapterPath = join(directory, 'studio-acp.mjs')
   await writeDshAcpAdapter(installation, adapterPath)
   const adaptation = dshPatchDocument(stringify([
@@ -104,7 +132,9 @@ export async function prepareDshWebProfile(input: { command: string; sourceHome:
   const adapterRow = (adaptation.contents as any).items[disabled.length + 1].get('insert').items[0]
   const modelConfig = parseDocument('provider: !!js ctx.agentDefaultModel.currentSelection().provider\nmodel: !!js ctx.agentDefaultModel.currentSelection().model\n', { logLevel: 'silent' })
   adapterRow.set('config', modelConfig.contents)
-  adaptation.add({ id: 'agent-presets', inject: ['settings'], config: dshPresetSourceConfig([...layers, profilePatch, homePatch], input.sourceHome) })
+  if (!usesRegistry) {
+    adaptation.add({ id: 'agent-presets', inject: ['settings'], config: dshPresetSourceConfig([...layers, profilePatch, homePatch], input.sourceHome) })
+  }
   adaptation.add({ id: 'agent-default-model', inject: ['settings'] })
   const path = join(directory, 'web-acp.patch.yml')
   await writeFile(path, String(adaptation), { mode: 0o600 })

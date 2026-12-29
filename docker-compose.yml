@@ -18,6 +18,7 @@ services:
       - ${HERMES_DATA_DIR:-./hermes_data}/lazy-packages:/opt/data/lazy-packages
     environment:
       - PORT=${PORT:-6060}
+      - TZ=${TZ:-Asia/Shanghai}
       - HERMES_HOME=/home/agent/.hermes
       - HERMES_WRITE_SAFE_ROOT=/home/agent/.hermes:/opt/data
       - HERMES_BIN=/opt/hermes/.venv/bin/hermes

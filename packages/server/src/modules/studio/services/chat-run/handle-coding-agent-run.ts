@@ -20,6 +20,7 @@ import type { AuthenticatedUser } from '../../public/auth'
 import { getSystemPrompt, studioMcpUsageGuidelines } from '../../public/runs/prompt'
 import { getSession, updateSession } from '../../repositories/session-store'
 import { logger } from '../../public/logging'
+import { buildOutboundRunEvent } from './resume-payload'
 
 export interface CodingAgentRunSocketData {
   studio_mcp_capabilities?: StudioMcpCapabilities
@@ -139,6 +140,23 @@ export async function handleCodingAgentRun(
   const persistedSession = getSession(sessionId)
   if (persistedSession && !persistedSession.user_id && socketUser?.id != null) {
     updateSession(sessionId, { user_id: String(socketUser.id) })
+  }
+  const resolvedWorkspace = String(persistedSession?.workspace || data.workspace || '').trim()
+  if (resolvedWorkspace) {
+    const payload = {
+      event: 'session.workspace.updated',
+      session_id: sessionId,
+      workspace: resolvedWorkspace,
+    }
+    const outbound = buildOutboundRunEvent('session.workspace.updated', payload)
+    if (typeof nsp?.to === 'function') {
+      nsp.to(`session:${sessionId}`).emit('session.workspace.updated', outbound)
+      if (!nsp?.adapter?.rooms?.get?.(`session:${sessionId}`)?.size && socket.connected) {
+        socket.emit('session.workspace.updated', outbound)
+      }
+    } else if (socket.connected) {
+      socket.emit('session.workspace.updated', outbound)
+    }
   }
 
   if (data.category_id !== undefined) {

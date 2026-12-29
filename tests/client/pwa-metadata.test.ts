@@ -7,14 +7,14 @@ describe('PWA metadata', () => {
 
     expect(html).toContain('rel="manifest" href="/manifest.webmanifest"')
     expect(html).toContain('rel="apple-touch-icon" href="/logo.png"')
-    expect(html).toContain('name="apple-mobile-web-app-title" content="Ekko Studio"')
+    expect(html).toContain('name="apple-mobile-web-app-title" content="我的助手"')
   })
 
   it('ships a standalone web manifest with the Hermes icon', () => {
     const manifest = JSON.parse(readFileSync('packages/client/public/manifest.webmanifest', 'utf8'))
 
-    expect(manifest.name).toBe('Ekko Studio')
-    expect(manifest.short_name).toBe('Ekko Studio')
+    expect(manifest.name).toBe('我的助手')
+    expect(manifest.short_name).toBe('我的助手')
     expect(manifest.display).toBe('standalone')
     expect(manifest.start_url).toBe('/#/hermes/chat')
     expect(manifest.icons).toEqual(expect.arrayContaining([

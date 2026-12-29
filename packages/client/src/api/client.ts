@@ -154,7 +154,9 @@ function isProfileWideSessionCollection(pathname: string): boolean {
     pathname === '/api/studio/sessions/batch-delete' ||
     pathname === '/api/studio/search/sessions' ||
     pathname === '/api/studio/sessions/search' ||
-    pathname === '/api/studio/sessions/conversations'
+    pathname === '/api/studio/sessions/conversations' ||
+    pathname === '/api/studio/session-categories' ||
+    pathname.startsWith('/api/studio/session-categories/')
 }
 
 function emitAuthNotice(kind: 'expired' | 'forbidden') {

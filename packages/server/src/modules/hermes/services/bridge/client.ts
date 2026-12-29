@@ -504,6 +504,13 @@ export class AgentBridgeClient {
     return this.request({ action: 'ping' })
   }
 
+  workerPing(profile?: string): Promise<AgentBridgeResponse> {
+    return this.request({
+      action: 'worker_ping',
+      ...(profile ? { profile } : {}),
+    })
+  }
+
   chat(
     sessionId: string,
     message: AgentBridgeMessage,

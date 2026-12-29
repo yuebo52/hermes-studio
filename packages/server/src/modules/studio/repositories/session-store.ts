@@ -408,7 +408,7 @@ export function getSessionMetadata(id: string): HermesSessionRow | null {
   if (!isSqliteAvailable()) return null
   const row = getDb()!.prepare(`
     SELECT s.*, p.title AS parent_title,
-      (
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT REPLACE(REPLACE(m.content, CHAR(10), ' '), CHAR(13), ' ')
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -417,8 +417,8 @@ export function getSessionMetadata(id: string): HermesSessionRow | null {
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message,
-      (
+      ) ELSE NULL END AS parent_last_message,
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT m.role
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -427,7 +427,7 @@ export function getSessionMetadata(id: string): HermesSessionRow | null {
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message_role
+      ) ELSE NULL END AS parent_last_message_role
     FROM ${SESSIONS_TABLE} s
     LEFT JOIN ${SESSIONS_TABLE} p ON p.id = s.parent_session_id
     WHERE s.id = ?
@@ -559,7 +559,7 @@ export function listSessions(
         ''
       ) AS preview,
       p.title AS parent_title,
-      (
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT REPLACE(REPLACE(m.content, CHAR(10), ' '), CHAR(13), ' ')
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -568,8 +568,8 @@ export function listSessions(
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message,
-      (
+      ) ELSE NULL END AS parent_last_message,
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT m.role
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -578,7 +578,7 @@ export function listSessions(
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message_role
+      ) ELSE NULL END AS parent_last_message_role
     FROM ${SESSIONS_TABLE} s
     LEFT JOIN ${SESSIONS_TABLE} p ON p.id = s.parent_session_id
     WHERE ${filters.sql}
@@ -824,7 +824,7 @@ export function getSessionDetail(id: string): HermesSessionDetailRow | null {
   const db = getDb()!
   const sessionRow = db.prepare(`
     SELECT s.*, p.title AS parent_title,
-      (
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT REPLACE(REPLACE(m.content, CHAR(10), ' '), CHAR(13), ' ')
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -833,8 +833,8 @@ export function getSessionDetail(id: string): HermesSessionDetailRow | null {
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message,
-      (
+      ) ELSE NULL END AS parent_last_message,
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT m.role
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -843,7 +843,7 @@ export function getSessionDetail(id: string): HermesSessionDetailRow | null {
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message_role
+      ) ELSE NULL END AS parent_last_message_role
     FROM ${SESSIONS_TABLE} s
     LEFT JOIN ${SESSIONS_TABLE} p ON p.id = s.parent_session_id
     WHERE s.id = ?
@@ -1070,7 +1070,7 @@ export function getSessionDetailPaginated(
   // Get session info
   const sessionRow = db.prepare(`
     SELECT s.*, p.title AS parent_title,
-      (
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT REPLACE(REPLACE(m.content, CHAR(10), ' '), CHAR(13), ' ')
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -1079,8 +1079,8 @@ export function getSessionDetailPaginated(
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message,
-      (
+      ) ELSE NULL END AS parent_last_message,
+      CASE WHEN s.parent_session_id IS NOT NULL THEN (
         SELECT m.role
         FROM ${MESSAGES_TABLE} m
         WHERE m.session_id = s.parent_session_id
@@ -1089,7 +1089,7 @@ export function getSessionDetailPaginated(
           AND TRIM(m.content) <> ''
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT 1
-      ) AS parent_last_message_role
+      ) ELSE NULL END AS parent_last_message_role
     FROM ${SESSIONS_TABLE} s
     LEFT JOIN ${SESSIONS_TABLE} p ON p.id = s.parent_session_id
     WHERE s.id = ?

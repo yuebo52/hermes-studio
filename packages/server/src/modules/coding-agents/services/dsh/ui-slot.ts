@@ -35,7 +35,16 @@ window.__ModuleLoader__.load({id:'studio-dsh-ui',factory(require){
 export const DSH_UI_SLOT_HOST = String.raw`
 export const inject=['connection','webServer'];
 export function apply(ctx){
-  Promise.resolve(ctx.get('loader').await()).then(()=>console.log('STUDIO_DSH_UI_READY:'+ctx.connection.authenticatedUrl('http://127.0.0.1:'+ctx.webServer.port)));
+  Promise.resolve(ctx.get('loader').await()).then(()=>{
+    const base='http://127.0.0.1:'+ctx.webServer.port;
+    let url=typeof ctx.connection.authenticatedUrl==='function'?ctx.connection.authenticatedUrl(base):undefined;
+    if(!url){
+      const entries=[];
+      ctx.emit(ctx.webServer,'webserver/entry-url',base,entries);
+      url=entries.find(entry=>entry&&entry.open&&typeof entry.url==='string')?.url||entries.find(entry=>entry&&typeof entry.url==='string')?.url;
+    }
+    if(url)console.log('STUDIO_DSH_UI_READY:'+url);
+  });
 }
 `
 

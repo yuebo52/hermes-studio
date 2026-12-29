@@ -484,7 +484,36 @@ def _set_path_env(agent_root: str | None = None, hermes_home: str | None = None)
     os.environ["HERMES_AGENT_BRIDGE_BASE_HOME"] = str(_normalize_base_home(resolved_home))
 
 
+_PREWARM_DONE = threading.Event()
+_PREWARM_DONE.set()
+_PREWARM_THREAD_ID: int | None = None
+
+
+def _begin_worker_prewarm() -> None:
+    _PREWARM_DONE.clear()
+
+
+def _mark_worker_prewarm_thread() -> None:
+    global _PREWARM_THREAD_ID
+    _PREWARM_THREAD_ID = threading.get_ident()
+
+
+def _finish_worker_prewarm() -> None:
+    global _PREWARM_THREAD_ID
+    _PREWARM_THREAD_ID = None
+    _PREWARM_DONE.set()
+
+
+def _wait_for_worker_prewarm(timeout: float = 15.0) -> None:
+    if _PREWARM_DONE.is_set():
+        return
+    if _PREWARM_THREAD_ID is not None and _PREWARM_THREAD_ID == threading.get_ident():
+        return
+    _PREWARM_DONE.wait(timeout)
+
+
 def _ensure_agent_imports() -> None:
+    _wait_for_worker_prewarm()
     root = _agent_root()
     if root is not None:
         root_s = str(root)

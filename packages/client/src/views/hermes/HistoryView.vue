@@ -388,8 +388,10 @@ function openPageSidebar() {
 
 onMounted(async () => {
   appStore.loadModels()
-  await profilesStore.fetchProfiles()
-  await loadHermesSessions()
+  await Promise.all([
+    profilesStore.fetchProfiles(),
+    loadHermesSessions(),
+  ])
   await syncRouteSession()
 
   mobileQuery = window.matchMedia('(max-width: 768px)')

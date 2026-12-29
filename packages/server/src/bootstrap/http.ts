@@ -13,7 +13,6 @@ import { initLoginLimiter } from '../modules/studio/services/auth/login-limiter'
 import { createShutdownHandler } from './lifecycle'
 import { setupTerminalWebSocket } from '../modules/hermes/sockets/terminal'
 import { setupKanbanEventsWebSocket } from '../modules/hermes/sockets/kanban-events'
-import { startVersionCheck } from './health'
 import { registerRoutes } from './routes'
 import { dshPluginUi } from '../modules/coding-agents/services'
 import './chat-agent-runtime-adapter'
@@ -27,13 +26,12 @@ import {
 } from '../modules/studio/services/group-chat/agent-relay'
 import { ChatRunSocket } from '../modules/studio/sockets/chat-run'
 import { startChatWebhookDispatcher } from '../modules/studio/services/webhooks'
-import { getAgentBridgeManager, startAgentBridgeManager } from '../modules/hermes/services/bridge'
+import { AgentBridgeClient, getAgentBridgeManager, startAgentBridgeManager } from '../modules/hermes/services/bridge'
 import { HermesSkillInjector } from '../modules/hermes/services/skills/injector'
 import { injectBundledMcpServer } from '../modules/hermes/services/mcp/studio-autoinject'
 import { ensureProfileGatewaysRunning } from '../modules/hermes/services/gateway/autostart'
 import { runRegisteredStartupTasks } from './startup-tasks'
 import { refreshConfiguredProviderModelCatalogsInBackground } from '../modules/hermes/services/providers/model-catalog-cache'
-import { initializeOpenCodeFreeInBackground } from '../modules/hermes/services/providers/opencode-free'
 import {
   scanLanDevices,
   selectLanIPv4Address,
@@ -274,6 +272,25 @@ async function startAgentBridge(hermesAvailable: boolean): Promise<void> {
     logger.warn(err, '[bootstrap] agent bridge failed to start')
     console.warn('[bootstrap] agent bridge failed to start:', err instanceof Error ? err.message : err)
   }
+}
+
+function prewarmDefaultBridgeWorkerInBackground(hermesAvailable: boolean, profile: string): void {
+  if (!hermesAvailable || shutdownRequested || !agentBridgeManager) return
+  const raw = String(process.env.HERMES_BRIDGE_STARTUP_MCP_PREWARM || '').trim().toLowerCase()
+  if (['0', 'false', 'no', 'off'].includes(raw)) return
+  const endpoint = agentBridgeManager.getReadiness?.().endpoint || process.env.HERMES_AGENT_BRIDGE_ENDPOINT
+  const client = new AgentBridgeClient({
+    ...(endpoint ? { endpoint } : {}),
+    timeoutMs: 30_000,
+    connectRetryMs: 2_000,
+  })
+  void client.workerPing(profile)
+    .then(() => {
+      console.log('[bootstrap] default bridge worker prewarmed, profile=%s', profile)
+    })
+    .catch((err) => {
+      logger.warn(err, '[bootstrap] failed to prewarm default bridge worker')
+    })
 }
 
 function startProfileGatewaysInBackground(hermesAvailable: boolean): void {
@@ -670,7 +687,6 @@ export async function bootstrap() {
     close: stopLanDiscoveryResponder,
   })
   refreshConfiguredProviderModelCatalogsInBackground('bootstrap')
-  initializeOpenCodeFreeInBackground()
 
   if (isDesktopRuntime()) {
     await startAgentBridge(hermesAgentAvailable)
@@ -694,7 +710,7 @@ export async function bootstrap() {
     agentBridgeManager,
     additionalShutdownSteps,
   )
-  startVersionCheck()
+  prewarmDefaultBridgeWorkerInBackground(hermesAgentAvailable, activeProfile)
   startProfileGatewaysInBackground(hermesAgentAvailable)
   console.log('[bootstrap] startup complete')
 }

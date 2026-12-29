@@ -115,10 +115,14 @@ describe('API Client', () => {
       localStorage.setItem('hermes_active_profile_name', 'research')
       mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => ({ data: 1 }) })
 
-      await request('/api/studio/sessions')
-
-      const [, options] = mockFetch.mock.calls[0]
-      expect(options.headers['X-Hermes-Profile']).toBeUndefined()
+      for (const path of [
+        '/api/studio/sessions',
+        '/api/studio/session-categories',
+        '/api/studio/session-categories/1',
+      ]) {
+        await request(path)
+        expect(mockFetch.mock.calls.at(-1)?.[1].headers['X-Hermes-Profile']).toBeUndefined()
+      }
     })
 
     it('does not add Authorization header when no token', async () => {

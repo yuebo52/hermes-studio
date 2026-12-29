@@ -1,7 +1,7 @@
 import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { stringify } from 'yaml'
-import { anchorDshPatch, dshPresetSourceConfig, optionalDshFile } from './web-profile'
+import { anchorDshPatch, dshBundlePatchPaths, dshPresetSourceConfig, hasDshPresetRegistry, optionalDshFile } from './web-profile'
 import { dshInstallation, dshPackageDirectory } from './installation'
 import { DSH_UI_SLOT_CLIENT, DSH_UI_SLOT_HOST } from './ui-slot'
 
@@ -22,8 +22,9 @@ export async function prepareDshManagementProfile(input: { command: string; sour
     const target = await dshPackageDirectory(name, [installation, manifestPath])
     if (bundles.includes(name)) {
       const pkg = JSON.parse(await optionalDshFile(join(target, 'package.json')))
-      if (typeof pkg.dsh?.bundle?.patch !== 'string') throw new Error(`Web bundle ${name} has no composition patch`)
-      layers.push(await optionalDshFile(join(target, pkg.dsh.bundle.patch)))
+      for (const patchPath of dshBundlePatchPaths(pkg, name)) {
+        layers.push(await optionalDshFile(join(target, patchPath)))
+      }
     }
     const link = join(directory, 'node_modules', name)
     await mkdir(dirname(link), { recursive: true })
@@ -44,12 +45,15 @@ export async function prepareDshManagementProfile(input: { command: string; sour
   await writeFile(join(slot, 'package.json'), JSON.stringify({ name: 'studio-dsh-ui', version: '0.0.0', type: 'module', exports: { '.': './index.js', './client': './client.js', './package.json': './package.json' }, dsh: { client: { platform: 'web', immediately: true, inject: ['slots', 'layout', 'locale', 'theme'], external: ['react'] } } }))
   await writeFile(join(slot, 'index.js'), DSH_UI_SLOT_HOST)
   await writeFile(join(slot, 'client.js'), DSH_UI_SLOT_CLIENT)
+  const usesRegistry = hasDshPresetRegistry(layers)
   const patch = join(input.rootDir, 'management.patch.yml')
   await writeFile(patch, stringify([
     { id: 'ui-sidebar', disabled: true },
-    { id: 'agent-presets', inject: ['settings'], config: dshPresetSourceConfig(layers, input.sourceHome) },
+    ...(!usesRegistry ? [
+      { id: 'agent-presets', inject: ['settings'], config: dshPresetSourceConfig(layers, input.sourceHome) },
+      { id: 'settings', config: { path: join(input.sourceHome, 'settings.yaml') } },
+    ] : []),
     { id: 'web-runtime', config: { printUrl: false, openBrowser: false, surfaceContext: false } },
-    { id: 'settings', config: { path: join(input.sourceHome, 'settings.yaml') } },
     { id: 'credentials', config: { path: join(input.sourceHome, '.credentials.yaml'), dshHome: input.sourceHome } },
     { insert: [{ id: 'studio-dsh-ui', name: 'studio-dsh-ui' }] },
   ]), { mode: 0o600 })

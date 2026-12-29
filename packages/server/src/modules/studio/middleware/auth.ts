@@ -382,6 +382,9 @@ export function resolveRequestedProfile(ctx: Context): string {
   if (ctx.path === '/api/hermes/available-models' && typeof ctx.query.profile !== 'string') {
     return ''
   }
+  if (ctx.path === '/api/studio/session-categories' || ctx.path.startsWith('/api/studio/session-categories/')) {
+    return ''
+  }
   const headerProfile = ctx.get('x-hermes-profile')
   const queryProfile = typeof ctx.query.profile === 'string' ? ctx.query.profile : ''
   const body = ctx.request.body as { profile?: unknown } | undefined

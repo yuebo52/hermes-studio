@@ -260,18 +260,51 @@ class BridgeBroker(_broker.BridgeBroker):
         return super().handle(req)
 
 
-def _prewarm_worker_imports() -> None:
+def _should_prewarm_mcp_in_background() -> bool:
+    sync_discovery = str(os.environ.get("HERMES_BRIDGE_STARTUP_DISCOVERY", "") or "").strip().lower()
+    if sync_discovery in {"1", "true", "yes", "on"}:
+        return False
+    raw = str(os.environ.get("HERMES_BRIDGE_STARTUP_MCP_PREWARM", "1") or "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _prewarm_worker_imports(profile: str | None = None) -> None:
     """Pre-import run_agent in the background so BridgeServer binds immediately."""
     import threading
 
+    _runtime._begin_worker_prewarm()
+
     def _warm() -> None:
+        _runtime._mark_worker_prewarm_thread()
+        imports_ready = False
         try:
             _ensure_agent_imports()
             import run_agent  # noqa: F401
+            imports_ready = True
         except Exception:
             pass
+        finally:
+            _runtime._finish_worker_prewarm()
 
-    threading.Thread(target=_warm, name="hermes-bridge-prewarm", daemon=True).start()
+        if imports_ready and _should_prewarm_mcp_in_background():
+            try:
+                discovered = _runtime._discover_bridge_mcp_tools()
+                _runtime._bridge_log("bridge.worker.mcp_prewarmed", {
+                    "profile": profile or _runtime._worker_profile() or "default",
+                    "discovered_tool_count": len(discovered),
+                })
+            except Exception as exc:
+                print(
+                    f"[hermes_bridge] background MCP prewarm failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    try:
+        threading.Thread(target=_warm, name="hermes-bridge-prewarm", daemon=True).start()
+    except Exception:
+        _runtime._finish_worker_prewarm()
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -287,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.worker_profile:
         _set_worker_profile_env(str(args.worker_profile or "default"))
         _log_worker_startup_context(str(args.worker_profile or "default"))
-        _prewarm_worker_imports()
+        _prewarm_worker_imports(str(args.worker_profile or "default"))
         BridgeServer(args.endpoint).serve_forever()
     else:
         BridgeBroker(args.endpoint, args.agent_root, args.hermes_home).serve_forever()

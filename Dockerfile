@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=nousresearch/hermes-agent:v0.21.6
+ARG BASE_IMAGE=nousresearch/hermes-agent:v1.1.2
 
 # ==========================================
 # Stage 1: Build stage
@@ -29,13 +29,23 @@ ENV NODE_OPTIONS=--max-old-space-size=4096 \
     npm_config_audit=false \
     npm_config_update_notifier=false
 
-# 安装依赖并编译原生模块
-RUN npm ci --ignore-scripts && npm rebuild node-pty
+# 安装依赖并编译原生模块（兼容 npm 12 默认阻止 lifecycle scripts 的行为）
+RUN npm ci --ignore-scripts \
+    && npm rebuild node-pty \
+    && (node -e "require('node-pty')" 2>/dev/null || ( \
+      NODE_GYP="$(find /opt/hermes/tools /usr/local /usr -name node-gyp.js -path '*/bin/node-gyp.js' 2>/dev/null | head -n 1)" \
+      && PYTHON_BIN="$(command -v python3 || find /opt/hermes/.venv/bin -name python3 -type f 2>/dev/null | head -n 1)" \
+      && test -n "$NODE_GYP" \
+      && cd node_modules/node-pty \
+      && node "$NODE_GYP" rebuild ${PYTHON_BIN:+--python "$PYTHON_BIN"} \
+      && node scripts/post-install.js \
+    ))
 
 # 复制源码并构建产物，移除开发依赖与验证 Sharp
 COPY . .
 RUN npm run build && npm prune --omit=dev
 RUN npm run verify:sharp-runtime
+RUN node -e "const pty = require('node-pty'); if (typeof pty.spawn !== 'function') process.exit(1)"
 
 # 清理 node_modules 和 dist 中不必要的文档、测试、SourceMap 文件以缩小体积
 RUN find node_modules -type f \( -name "*.map" -o -name "*.d.ts" -o -name "*.md" -o -name "LICENSE*" \) -delete \

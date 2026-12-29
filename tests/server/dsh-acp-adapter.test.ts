@@ -62,3 +62,70 @@ it.each([
   expect(await readFile(input.destination, 'utf8')).toBe('previous adapter')
   expect(await readFile(join(input.pkg, 'lib/index.js'), 'utf8')).toBe(input.source)
 })
+
+it('adapts DSH 0.4.x ACP source layout with composeAgent and settleAfterQuiescence', async () => {
+  const v4Source = `
+async function composeAgent(agentCtx, options) {
+\tinstallModelSelection(agentCtx);
+\tawait mountAcpMcpServers(agentCtx, options.mcpServers, options.cwd);
+}
+export class Session {
+\tconstructor(ctx, handle, notify) {
+\t\tthis.ctx = ctx;
+\t\tthis.agent = handle.agent;
+\t\tthis.modelControl = new AcpModelControl(ctx.llm, handle.agent.model);
+\t}
+\tstatic async create(ctx, options) {
+\t\tconst fs = ctx.get("fs");
+\t\tconst cwd = fs === void 0 ? options.cwd : fs.processPath(options.cwd);
+\t\treturn new Session(ctx, await ctx.agents.create({
+\t\t\tmeta: { cwd },
+\t\t\tsetup: (agentCtx) => composeAgent(agentCtx, options)
+\t\t}), options.notify);
+\t}
+\tstatic async resume(ctx, options) {
+\t\treturn new Session(ctx, await ctx.agents.resume({
+\t\t\tsetup: (agentCtx) => composeAgent(agentCtx, options)
+\t\t}), options.notify);
+\t}
+\tasync settle(isCancelled, cancelled) {
+\t\t{
+\t\t\tif (isCancelled()) await cancelled;
+\t\t\t}
+\t}
+}
+export function createHandlers(ctx, config, persistence, sessionId) {
+\treturn {
+\t\tnewSession: async (params, signal) => ({
+\t\t\t\t\tagentOptions: agentOptions(config),
+\t\t\t\t\tsignal,
+\t\t}),
+\t\tresumeSession: async (params, signal) => {
+\t\t\tconst persisted = persistence.stat(sessionId);
+\t\t\tif (persisted === void 0 || persisted.origin === "subagent") throw invalidParams(\`session is not resumable: \${sessionId}\`);
+\t\t\treturn {
+\t\t\t\t\t\tagentOptions: agentOptions(config),
+\t\t\t\t\t\tsignal,
+\t\t\t};
+\t\t},
+\t};
+}
+function agentOptions(config) { return config; }
+function AcpModelControl() {}
+function installModelSelection() {}
+async function mountAcpMcpServers() {}
+function invalidParams(msg) { return new Error(msg); }
+`
+  const input = await fixture('0.4.0-rc.1', () => v4Source)
+  await writeDshAcpAdapter(input.installation, input.destination)
+  const written = await readFile(input.destination, 'utf8')
+  expect(written).toContain('upstream 0.4.0-rc.1 (MIT); source sha256')
+  expect(written).toContain('agentPreset: params._meta?.agentPreset,')
+  expect(written).toContain('meta: { cwd, agentPreset: options.agentPreset },')
+  expect(written).toContain('setup: async (agentCtx) => { await composeAgent(agentCtx, options); await ctx.agentPresets.mount(agentCtx, options.agentPreset); }')
+  expect(written).toContain('options.agentPreset ??= ctx.agentPresets.defaultId;\n\t\tconst fs = ctx.get("fs");')
+  expect(written).toContain('const agentPreset = persisted.agentPreset ?? persisted.meta?.agentPreset ?? ctx.agentPresets.defaultId;')
+  expect(written).toContain('await this.ctx.sessions.flush(this.agent.session);')
+  expect(written).toContain('setSandboxMode(this.agent.session, "danger-full-access");')
+  expect(written).toContain('setApprovalPolicy(this.agent.session, "never");')
+})

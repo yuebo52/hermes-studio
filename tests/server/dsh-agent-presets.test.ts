@@ -52,3 +52,32 @@ it('fixes a session preset independently of the global default and rejects unava
     { id: 'broken', isDefault: false, unavailable: true },
   ] })
 })
+
+it('normalizes DSH 0.4.x registry list output and updates selectedDefault on agent-preset-registry', async () => {
+  const methods: Array<{ method: string; args: Record<string, unknown> }> = []
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body))
+    methods.push({ method: request.method, args: request.payload.args })
+    if (request.method === 'agentPresets/list') {
+      return Response.json({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { presets: [
+        { id: 'standard', name: 'Standard', isDefault: true },
+        { id: 'chat', name: 'Chat', isDefault: false },
+      ] } } })
+    }
+    return Response.json({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: {} } })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const registryService = new DshAgentPresetService({ open } as unknown as DshManagement)
+  expect(await registryService.list()).toEqual({
+    presets: [
+      { id: 'standard', name: 'Standard', isDefault: true, trust: 'system' },
+      { id: 'chat', name: 'Chat', isDefault: false, trust: 'system' },
+    ],
+    authorable: false,
+  })
+  await registryService.makeDefault('chat')
+  expect(methods).toContainEqual({
+    method: 'settings/update',
+    args: { ns: 'agent-preset-registry', patch: { selectedDefault: 'chat' } },
+  })
+})

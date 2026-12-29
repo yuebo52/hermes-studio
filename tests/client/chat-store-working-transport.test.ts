@@ -378,4 +378,40 @@ describe('sidebar activity through the real chat API', () => {
     expect(store.isSessionWorking('one')).toBe(false)
     expect(store.isSessionLive('one')).toBe(false)
   })
+
+  it('clears isLocalOnly on run.started and session.workspace.updated for new coding agent sessions', async () => {
+    const created = store.newChat({
+      source: 'coding_agent',
+      agent: 'codex',
+      codingAgentId: 'codex',
+      codingAgentMode: 'scoped',
+      workspace: '/opt/data/workspaces/demo',
+    })
+    expect(created.isLocalOnly).toBe(true)
+    await store.switchSession(created.id)
+    await store.sendMessage('inspect files')
+    const socket = socketState.sockets.at(-1)!
+    socket.__trigger('run.started', { event: 'run.started', session_id: created.id })
+    expect(store.activeSession?.isLocalOnly).toBe(false)
+    expect(store.activeSession?.workspace).toBe('/opt/data/workspaces/demo')
+
+    const created2 = store.newChat({
+      source: 'coding_agent',
+      agent: 'codex',
+      codingAgentId: 'codex',
+      codingAgentMode: 'scoped',
+      workspace: '/opt/data/workspaces/initial',
+    })
+    expect(created2.isLocalOnly).toBe(true)
+    await store.switchSession(created2.id)
+    await store.sendMessage('inspect files')
+    const socket2 = socketState.sockets.at(-1)!
+    socket2.__trigger('session.workspace.updated', {
+      event: 'session.workspace.updated',
+      session_id: created2.id,
+      workspace: '/opt/data/workspaces/resolved',
+    })
+    expect(store.activeSession?.isLocalOnly).toBe(false)
+    expect(store.activeSession?.workspace).toBe('/opt/data/workspaces/resolved')
+  })
 })

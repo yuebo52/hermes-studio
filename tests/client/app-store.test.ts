@@ -220,6 +220,21 @@ describe('App Store', () => {
     expect(store.updateAvailable).toBe(false)
   })
 
+  it('ignores version upgrade hints from the health response', async () => {
+    mockStudioSystemApi.checkHealth.mockResolvedValue({
+      status: 'ok',
+      webui_version: 'test',
+      webui_latest: '9.9.9',
+      webui_update_available: true,
+    })
+    const store = useAppStore()
+
+    await store.checkConnection()
+
+    expect(store.latestVersion).toBe('')
+    expect(store.updateAvailable).toBe(false)
+  })
+
   it('clears the updating state and reports failure when self-update request fails', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     mockStudioSystemApi.triggerUpdate.mockRejectedValue(new Error('install failed'))

@@ -8,7 +8,7 @@ import YAML from 'js-yaml'
 import { logger } from '../../../studio/public/logging'
 import { isGatewayRunningForProfile } from '../gateway/autostart'
 import { startGatewayRunManaged } from '../gateway/runner'
-import { getActiveProfileDir, getActiveProfileName, getProfileDir, listProfileNamesFromDisk } from '../profiles/profile'
+import { getActiveProfileDir, getActiveProfileName, getHermesBaseDir, getProfileDir, listProfileNamesFromDisk } from '../profiles/profile'
 import { parseProfileListRuntimeInfo, type ProfileListRuntimeInfo } from '../profiles/profile-list-parser'
 import { probeHermesCliVersion } from './discovery'
 import { execHermesWithBin, spawnHermesWithBin } from './process'
@@ -585,21 +585,75 @@ function readProfileDefaultModel(name: string): string {
   return '—'
 }
 
+const PROFILE_LIST_RUNTIME_CACHE_TTL_MS = 30_000
+
+interface ProfileListRuntimeCacheEntry {
+  home: string
+  updatedAt: number
+  data: Map<string, ProfileListRuntimeInfo>
+}
+
+let profileListRuntimeCache: ProfileListRuntimeCacheEntry | null = null
+let profileListRuntimeRefresh: { home: string; promise: Promise<Map<string, ProfileListRuntimeInfo>> } | null = null
+
+export function invalidateProfileListRuntimeCache(): void {
+  profileListRuntimeCache = null
+}
+
+function refreshProfileListRuntimeInfo(profileNames: string[]): Promise<Map<string, ProfileListRuntimeInfo>> {
+  const home = getHermesBaseDir()
+  if (profileListRuntimeRefresh && profileListRuntimeRefresh.home === home) {
+    return profileListRuntimeRefresh.promise
+  }
+
+  let promise!: Promise<Map<string, ProfileListRuntimeInfo>>
+  promise = (async () => {
+    try {
+      const { stdout } = await execHermesWithBin(resolveHermesBin(), ['profile', 'list'], {
+        timeout: 10000,
+        ...execOpts,
+      })
+      const parsed = parseProfileListRuntimeInfo(stdout, profileNames)
+      profileListRuntimeCache = {
+        home,
+        updatedAt: Date.now(),
+        data: parsed,
+      }
+      return parsed
+    } catch (err: any) {
+      logger.warn(err, 'Hermes CLI: profile list failed; falling back to disk profile list')
+      return profileListRuntimeCache?.home === home
+        ? profileListRuntimeCache.data
+        : new Map<string, ProfileListRuntimeInfo>()
+    } finally {
+      if (profileListRuntimeRefresh?.promise === promise) {
+        profileListRuntimeRefresh = null
+      }
+    }
+  })()
+
+  profileListRuntimeRefresh = { home, promise }
+  return promise
+}
+
 /**
  * List all profiles
  */
-export async function listProfiles(): Promise<HermesProfile[]> {
+export async function listProfiles(options?: { fresh?: boolean }): Promise<HermesProfile[]> {
+  const home = getHermesBaseDir()
   const profileNames = listProfileNamesFromDisk()
   const activeProfileName = getActiveProfileName()
-  let runtimeInfo = new Map<string, ProfileListRuntimeInfo>()
-  try {
-    const { stdout } = await execHermesWithBin(resolveHermesBin(), ['profile', 'list'], {
-      timeout: 10000,
-      ...execOpts,
-    })
-    runtimeInfo = parseProfileListRuntimeInfo(stdout, profileNames)
-  } catch (err: any) {
-    logger.warn(err, 'Hermes CLI: profile list failed; falling back to disk profile list')
+  let runtimeInfo: Map<string, ProfileListRuntimeInfo>
+
+  if (options?.fresh) {
+    runtimeInfo = await refreshProfileListRuntimeInfo(profileNames)
+  } else {
+    const cached = profileListRuntimeCache?.home === home ? profileListRuntimeCache : null
+    runtimeInfo = cached ? cached.data : new Map<string, ProfileListRuntimeInfo>()
+    const isStale = !cached || (Date.now() - cached.updatedAt) >= PROFILE_LIST_RUNTIME_CACHE_TTL_MS
+    if (isStale) {
+      void refreshProfileListRuntimeInfo(profileNames)
+    }
   }
 
   return profileNames.map(name => {
@@ -664,9 +718,10 @@ export async function createProfile(name: string, clone?: boolean): Promise<stri
 
   try {
     const { stdout, stderr } = await execHermesWithBin(resolveHermesBin(), args, {
-      timeout: 15000,
+      timeout: 90000,
       ...execOpts,
     })
+    invalidateProfileListRuntimeCache()
     return stdout || stderr
   } catch (err: any) {
     logger.error(err, 'Hermes CLI: profile create failed')
@@ -680,9 +735,10 @@ export async function createProfile(name: string, clone?: boolean): Promise<stri
 export async function deleteProfile(name: string): Promise<boolean> {
   try {
     await execHermesWithBin(resolveHermesBin(), ['profile', 'delete', name, '--yes'], {
-      timeout: 10000,
+      timeout: 30000,
       ...execOpts,
     })
+    invalidateProfileListRuntimeCache()
     return true
   } catch (err: any) {
     logger.error(err, 'Hermes CLI: profile delete failed')
@@ -699,6 +755,7 @@ export async function renameProfile(oldName: string, newName: string): Promise<b
       timeout: 10000,
       ...execOpts,
     })
+    invalidateProfileListRuntimeCache()
     return true
   } catch (err: any) {
     logger.error(err, 'Hermes CLI: profile rename failed')
@@ -715,6 +772,7 @@ export async function useProfile(name: string): Promise<string> {
       timeout: 10000,
       ...execOpts,
     })
+    invalidateProfileListRuntimeCache()
     return stdout || stderr
   } catch (err: any) {
     logger.error(err, 'Hermes CLI: profile use failed')

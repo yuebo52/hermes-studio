@@ -45,6 +45,17 @@ from bridge_runtime import (
 )
 
 
+def _import_async_delegation() -> Any:
+    try:
+        import tools.async_delegation as mod
+        return mod
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tools", "tools.async_delegation"}:
+            raise
+        import agent.subagents.background as mod
+        return mod
+
+
 def _bind_session_workspace_cwd(session_id: str, workspace: str | None) -> bool:
     workspace_cwd = str(workspace or "").strip()
     if not workspace_cwd:
@@ -1136,7 +1147,9 @@ class AgentPool:
         pending_notification_count = 0
         if loaded_session_ids:
             try:
-                from tools.async_delegation import claim_event_delivery, complete_completion_delivery
+                async_delegation = _import_async_delegation()
+                claim_event_delivery = async_delegation.claim_event_delivery
+                complete_completion_delivery = async_delegation.complete_completion_delivery
                 from tools.process_registry import format_process_notification, process_registry
 
                 def owns_event(evt: dict[str, Any]) -> bool:
@@ -1207,7 +1220,7 @@ class AgentPool:
         }
 
     def complete_background_notification(self, delegation_id: str, claim_id: str) -> dict[str, Any]:
-        from tools.async_delegation import complete_completion_delivery
+        complete_completion_delivery = _import_async_delegation().complete_completion_delivery
 
         completed = complete_completion_delivery(delegation_id, claim_id)
         with self._lock:
@@ -1215,7 +1228,7 @@ class AgentPool:
         return {"delegation_id": delegation_id, "completed": bool(completed)}
 
     def release_background_notification(self, delegation_id: str, claim_id: str) -> dict[str, Any]:
-        from tools.async_delegation import release_completion_delivery
+        release_completion_delivery = _import_async_delegation().release_completion_delivery
 
         released = release_completion_delivery(delegation_id, claim_id)
         with self._lock:
@@ -2176,7 +2189,7 @@ class AgentPool:
     @staticmethod
     def _background_delegation_ids_for_session(session_id: str) -> list[str]:
         try:
-            from tools.async_delegation import list_async_delegations
+            list_async_delegations = _import_async_delegation().list_async_delegations
 
             ids = []
             for record in list_async_delegations():
@@ -2197,7 +2210,7 @@ class AgentPool:
     def has_active_background_for_session(self, session_id: str) -> bool:
         """Return whether a session still owns running background work."""
         try:
-            from tools.async_delegation import list_async_delegations
+            list_async_delegations = _import_async_delegation().list_async_delegations
 
             for record in list_async_delegations():
                 if str(record.get("status") or "").lower() not in {"running", "finalizing"}:
@@ -2224,7 +2237,7 @@ class AgentPool:
     @staticmethod
     def _interrupt_background_for_session(session_id: str, reason: str) -> int:
         try:
-            from tools.async_delegation import interrupt_for_session
+            interrupt_for_session = _import_async_delegation().interrupt_for_session
 
             return int(interrupt_for_session(
                 session_key=session_id,
@@ -2997,10 +3010,9 @@ class AgentPool:
         interrupted_delegations = 0
         active_count = None
         try:
-            from tools.async_delegation import active_count as async_active_count
-            from tools.async_delegation import interrupt_all
-
-            active_count = async_active_count
+            async_delegation = _import_async_delegation()
+            active_count = async_delegation.active_count
+            interrupt_all = async_delegation.interrupt_all
             interrupted_delegations = int(interrupt_all("agent_bridge_shutdown") or 0)
         except Exception:
             pass
@@ -3026,7 +3038,7 @@ class AgentPool:
         released_claims = 0
         if claimed_notifications:
             try:
-                from tools.async_delegation import release_completion_delivery
+                release_completion_delivery = _import_async_delegation().release_completion_delivery
 
                 for delegation_id, claim_id in claimed_notifications:
                     if release_completion_delivery(delegation_id, claim_id):

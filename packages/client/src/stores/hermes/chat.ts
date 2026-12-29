@@ -1788,6 +1788,8 @@ export const useChatStore = defineStore('chat', () => {
       }
       sessions.value = [...localOnlySessions, ...fresh]
       pruneCompletedUnreadSessions(new Set(sessions.value.map(s => s.id)))
+      isLoadingSessions.value = false
+      sessionsLoaded.value = true
 
       // A session load may have started before the user selected or created a
       // different chat. Keep the refreshed list, but do not let that stale
@@ -3448,6 +3450,12 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  function markSessionPersisted(sid: string) {
+    const target = sessions.value.find(s => s.id === sid)
+    if (target) target.isLocalOnly = false
+    if (activeSession.value?.id === sid) activeSession.value.isLocalOnly = false
+  }
+
   function applySessionWorkspaceUpdate(evt: RunEvent) {
     const sid = evt.session_id
     const workspace = typeof evt.workspace === 'string' ? evt.workspace.trim() : ''
@@ -3953,6 +3961,7 @@ export const useChatStore = defineStore('chat', () => {
           if (eventRunMarker) activeRunMarker = eventRunMarker
           switch (evt.event) {
             case 'run.started':
+              markSessionPersisted(sid)
               clearSessionCompletedUnread(sid)
               serverWorking.value.add(sid)
               setRunStartedAt(sid, Date.now())
@@ -4660,6 +4669,7 @@ export const useChatStore = defineStore('chat', () => {
         }
 
         case 'run.started':
+          markSessionPersisted(sid)
           clearSessionCompletedUnread(sid)
           serverWorking.value.add(sid)
           setRunStartedAt(sid, Date.now())

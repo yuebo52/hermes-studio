@@ -6,6 +6,7 @@ import { DshPluginError } from './errors'
 import { dshInstallation, dshPackageDirectory } from './installation'
 import { createHash } from 'node:crypto'
 import { readDshPluginMetadata } from './plugin-metadata'
+import { dshBundlePatchPaths, dshPatchDocument, optionalDshFile } from './web-profile'
 
 export interface DshNativePluginEntry {
   entryId: string
@@ -21,14 +22,11 @@ export interface DshNativePreset {
   sourcePath: string; isDefault: boolean; entries: DshNativePluginEntry[]; error?: string
 }
 
-/** Inspect native Cordis compositions as data, preserving expressions without executing them. */
-export function nativePluginEntries(content: string): DshNativePluginEntry[] {
-  const document = parseDocument(content, { logLevel: 'silent' })
-  if (document.errors.length || !isSeq(document.contents)) throw new Error('Invalid composition')
+function scanNativePluginEntries(sequence: unknown): DshNativePluginEntry[] {
   const entries: DshNativePluginEntry[] = []
-  const scan = (sequence: unknown, parents: string[], inherited: boolean | 'conditional') => {
-    if (!isSeq(sequence)) throw new Error('Invalid group')
-    for (const [index, row] of sequence.items.entries()) {
+  const scan = (node: unknown, parents: string[], inherited: boolean | 'conditional') => {
+    if (!isSeq(node)) throw new Error('Invalid group')
+    for (const [index, row] of node.items.entries()) {
       if (!isMap(row) || typeof row.get('name') !== 'string') throw new Error('Invalid plugin row')
       const entryId = typeof row.get('id') === 'string' ? String(row.get('id')) : String(index + 1)
       const disabled = row.get('disabled', true)
@@ -38,8 +36,15 @@ export function nativePluginEntries(content: string): DshNativePluginEntry[] {
       else entries.push({ entryId, moduleName: String(row.get('name')), configuredEnabled: enabled, runtimePhase: null, groupPath: parents })
     }
   }
-  scan(document.contents, [], true)
+  scan(sequence, [], true)
   return entries
+}
+
+/** Inspect native Cordis compositions as data, preserving expressions without executing them. */
+export function nativePluginEntries(content: string): DshNativePluginEntry[] {
+  const document = parseDocument(content, { logLevel: 'silent' })
+  if (document.errors.length || !isSeq(document.contents)) throw new Error('Invalid composition')
+  return scanNativePluginEntries(document.contents)
 }
 async function optionalDocument(path: string): Promise<YAMLMap | null> {
   try {
@@ -50,13 +55,127 @@ async function optionalDocument(path: string): Promise<YAMLMap | null> {
 }
 function within(root: string, path: string) { const rel = relative(root, path); return rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel) }
 
+export async function readRegistryDshPresets(installation: string, sourceHome: string) {
+  const req = createRequire(installation)
+  let registryPkgPath: string
+  let webAppPkgPath: string
+  try {
+    registryPkgPath = req.resolve('@deepseek-ai/dsh-agent-preset-registry/package.json')
+    webAppPkgPath = req.resolve('@deepseek-ai/dsh-web-app/package.json')
+  } catch {
+    throw new DshPluginError(422, 'DSH_CAPABILITY_UNSUPPORTED', 'This DSH installation does not expose native presets')
+  }
+  const registryPkg = JSON.parse(await readFile(registryPkgPath, 'utf8'))
+  const webAppPkg = JSON.parse(await readFile(webAppPkgPath, 'utf8'))
+  const webAppDir = dirname(webAppPkgPath)
+  const patchSources: Array<{ path: string; content: string; trust: 'system' | 'user' }> = []
+  for (const rel of dshBundlePatchPaths(webAppPkg, '@deepseek-ai/dsh-web-app')) {
+    const full = join(webAppDir, rel)
+    patchSources.push({ path: full, content: await optionalDshFile(full, '[]\n'), trust: 'system' })
+  }
+  for (const rel of ['profiles/web/cordis.patch.yml', 'cordis.patch.yml']) {
+    const full = join(sourceHome, rel)
+    patchSources.push({ path: full, content: await optionalDshFile(full, '[]\n'), trust: 'user' })
+  }
+
+  let defaultPreset = 'standard'
+  const byRowId = new Map<string, DshNativePreset & { order: number }>()
+
+  const applyConfig = (target: DshNativePreset & { order: number }, cfg: YAMLMap) => {
+    const idVal = cfg.get('id')
+    if (typeof idVal === 'string' && idVal.trim()) target.id = idVal.trim()
+    for (const key of ['name', 'description'] as const) {
+      const value = cfg.get(key)
+      if (typeof value === 'string') target[key] = value
+    }
+    const order = cfg.get('order')
+    if (typeof order === 'number' && Number.isFinite(order)) target.order = order
+    if (cfg.has('plugins')) {
+      try {
+        target.entries = scanNativePluginEntries(cfg.get('plugins', true))
+        delete target.error
+      } catch {
+        target.error = 'DSH_COMPOSITION_UNREADABLE'
+      }
+    }
+  }
+
+  for (const source of patchSources) {
+    let doc
+    try { doc = dshPatchDocument(source.content) } catch { continue }
+    for (const patch of (doc.contents as any).items) {
+      if (!isMap(patch)) continue
+      const inserted = patch.get('insert', true)
+      if (isSeq(inserted)) {
+        for (const row of inserted.items) {
+          if (!isMap(row)) continue
+          const rowId = typeof row.get('id') === 'string' ? String(row.get('id')) : ''
+          const cfg = row.get('config', true)
+          if (rowId === 'agent-preset-registry' && isMap(cfg)) {
+            const selected = cfg.get('selectedDefault')
+            const configured = cfg.get('default')
+            if (typeof selected === 'string' && selected.trim()) defaultPreset = selected.trim()
+            else if (typeof configured === 'string' && configured.trim()) defaultPreset = configured.trim()
+          }
+          if (row.get('name') === '@deepseek-ai/dsh-agent-preset' && isMap(cfg)) {
+            const idVal = cfg.get('id')
+            if (typeof idVal !== 'string' || !idVal.trim()) continue
+            const preset: DshNativePreset & { order: number } = {
+              id: idVal.trim(),
+              name: idVal.trim(),
+              description: '',
+              trust: source.trust,
+              sourcePath: source.path,
+              isDefault: false,
+              entries: [],
+              order: Number.MAX_SAFE_INTEGER,
+            }
+            applyConfig(preset, cfg as unknown as YAMLMap)
+            byRowId.set(rowId || preset.id, preset)
+          }
+        }
+        continue
+      }
+      const patchId = typeof patch.get('id') === 'string' ? String(patch.get('id')) : ''
+      const cfg = patch.get('config', true)
+      if (patchId === 'agent-preset-registry' && isMap(cfg)) {
+        const selected = cfg.get('selectedDefault')
+        const configured = cfg.get('default')
+        if (typeof selected === 'string' && selected.trim()) defaultPreset = selected.trim()
+        else if (typeof configured === 'string' && configured.trim()) defaultPreset = configured.trim()
+      } else if (patchId && byRowId.has(patchId) && isMap(cfg)) {
+        const target = byRowId.get(patchId)!
+        target.sourcePath = source.path
+        applyConfig(target, cfg as unknown as YAMLMap)
+      }
+    }
+  }
+
+  const presets: DshNativePreset[] = [...byRowId.values()]
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+    .map(({ order: _order, ...preset }) => ({ ...preset, isDefault: preset.id === defaultPreset }))
+
+  return {
+    source: 'native-presets' as const,
+    sourceHome,
+    packageVersion: String(registryPkg.version || ''),
+    defaultPreset,
+    runtimeConnected: false as const,
+    discovery: 'shipped-and-user-roots' as const,
+    presets,
+  }
+}
+
 /** Resolve the installed CLI's own dependency graph, not Studio's supplemental package list. */
 export async function readNativeDshPluginInventory(command: string, sourceHome: string) {
   const installation = await dshInstallation(command)
-  let packagePath: string
-  try { packagePath = createRequire(installation).resolve('@deepseek-ai/dsh-agent-presets/package.json') }
-  catch { throw new DshPluginError(422, 'DSH_CAPABILITY_UNSUPPORTED', 'This DSH installation does not expose native presets') }
-  const inventory = await readNativeDshPresetRoots(packagePath, sourceHome)
+  let inventory: Awaited<ReturnType<typeof readNativeDshPresetRoots>>
+  try {
+    const packagePath = createRequire(installation).resolve('@deepseek-ai/dsh-agent-presets/package.json')
+    inventory = await readNativeDshPresetRoots(packagePath, sourceHome)
+  } catch {
+    inventory = await readRegistryDshPresets(installation, sourceHome)
+  }
   const cache = new Map<string, ReturnType<typeof readDshPluginMetadata>>()
   await Promise.all(inventory.presets.flatMap(preset => preset.entries.map(async entry => {
     if (!cache.has(entry.moduleName)) cache.set(entry.moduleName, readDshPluginMetadata(entry.moduleName, [installation, join(sourceHome, 'profiles/web/package.json')]))

@@ -29,6 +29,63 @@ from bridge_runtime import (
 )
 from bridge_transport import _make_listen_socket, _read_json_request, _write_json_response
 
+def _mcp_server_name(key: Any) -> str:
+    if isinstance(key, tuple) and len(key) >= 2:
+        return str(key[1])
+    return str(key)
+
+
+def _find_mcp_server_entries(_servers: Any, name: str) -> list[tuple[Any, Any]]:
+    exact = None
+    scoped: list[tuple[Any, Any]] = []
+    for raw_key, task in list(_servers.items()):
+        if raw_key == name:
+            exact = (raw_key, task)
+        elif _mcp_server_name(raw_key) == name:
+            scoped.append((raw_key, task))
+    if exact is not None:
+        return [exact, *scoped]
+    return scoped
+
+
+def _resolve_mcp_runtime() -> tuple[Any, Any, Any, Any, Any]:
+    # Preserve explicit test/runtime opt-out sentinel even when a modular
+    # Hermes v1.1.2+ MCP runtime is importable in the same interpreter.
+    if "tools.mcp_tool" in sys.modules and sys.modules["tools.mcp_tool"] is None:
+        raise ImportError("tools.mcp_tool disabled")
+
+    try:
+        _ensure_agent_imports()
+    except RuntimeError:
+        pass
+
+    try:
+        from tools.mcp_tool import _servers, _lock
+        try:
+            from tools.mcp_tool_loop import _run_on_mcp_loop
+        except ModuleNotFoundError as exc:
+            if exc.name != "tools.mcp_tool_loop":
+                raise
+            from tools.mcp_tool import _run_on_mcp_loop
+        try:
+            from tools.mcp_tool_discovery import discover_mcp_tools, register_mcp_servers
+        except ModuleNotFoundError as exc:
+            if exc.name != "tools.mcp_tool_discovery":
+                raise
+            from tools.mcp_tool import discover_mcp_tools, register_mcp_servers
+        return _servers, _lock, _run_on_mcp_loop, discover_mcp_tools, register_mcp_servers
+    except ImportError:
+        from tools.mcp.runtime import _run_on_mcp_loop, get_runtime_store
+        from tools.mcp_tool_discovery import discover_mcp_tools, register_mcp_servers
+
+        store = get_runtime_store()
+        servers = getattr(store, "servers", None)
+        lock = getattr(store, "lock", None)
+        if servers is None or lock is None:
+            raise ImportError("Hermes MCP runtime store does not expose servers and lock")
+        return servers, lock, _run_on_mcp_loop, discover_mcp_tools, register_mcp_servers
+
+
 class BridgeServer:
     IDLE_TIMEOUT_SECONDS = 30 * 60  # 30 minutes
     GC_INTERVAL_SECONDS = 60  # check every minute
@@ -370,36 +427,19 @@ class BridgeServer:
 
     def _shutdown_all_mcp_servers(self) -> int:
         try:
-            from tools.mcp_tool import _servers, _lock
-            try:
-                from tools.mcp_tool_loop import _run_on_mcp_loop
-            except ModuleNotFoundError as exc:
-                if exc.name != "tools.mcp_tool_loop":
-                    raise
-                from tools.mcp_tool import _run_on_mcp_loop
+            _servers, _lock, _run_on_mcp_loop, _discover_mcp_tools, _register_mcp_servers = _resolve_mcp_runtime()
         except ImportError:
             return 0
         with _lock:
-            names = list(_servers.keys())
+            names = list(dict.fromkeys(_mcp_server_name(key) for key in _servers.keys()))
         return self._shutdown_mcp_servers(names, _servers, _lock, _run_on_mcp_loop)
 
     def _handle_mcp_action(self, action: str, req: dict[str, Any], profile: str | None = None) -> dict[str, Any]:
         """Handle MCP management actions in worker process."""
         try:
-            from tools.mcp_tool import _servers, _lock
-            try:
-                from tools.mcp_tool_loop import _run_on_mcp_loop
-            except ModuleNotFoundError as exc:
-                if exc.name != "tools.mcp_tool_loop":
-                    raise
-                from tools.mcp_tool import _run_on_mcp_loop
-            try:
-                from tools.mcp_tool_discovery import discover_mcp_tools, register_mcp_servers
-            except ModuleNotFoundError as exc:
-                if exc.name != "tools.mcp_tool_discovery":
-                    raise
-                from tools.mcp_tool import discover_mcp_tools, register_mcp_servers
-        except ImportError:
+            _servers, _lock, _run_on_mcp_loop, discover_mcp_tools, register_mcp_servers = _resolve_mcp_runtime()
+        except ImportError as exc:
+            print(f"[mcp-runtime] failed to resolve Hermes MCP runtime: {exc!r}", file=sys.stderr, flush=True)
             # Older/minimal Hermes runtimes may not ship the live MCP module.
             # Keep config listing usable so Studio clients can render the MCP
             # page instead of failing during initial load.
@@ -477,9 +517,12 @@ class BridgeServer:
 
         with _lock:
             server_snapshot = list(_servers.items())
-        for name, task in server_snapshot:
-            if name not in profile_server_names:
+        seen_names: set[str] = set()
+        for raw_key, task in server_snapshot:
+            name = _mcp_server_name(raw_key)
+            if name not in profile_server_names or name in seen_names:
                 continue
+            seen_names.add(name)
             raw_tool_names = []
             try:
                 for mcp_tool in getattr(task, "_tools", []):
@@ -560,18 +603,19 @@ class BridgeServer:
     @staticmethod
     def _shutdown_mcp_server(name: str, _servers, _lock, run_on_mcp_loop) -> bool:
         with _lock:
-            task = _servers.get(name)
-        if task is None:
+            entries = _find_mcp_server_entries(_servers, name)
+        if not entries:
             return False
 
-        try:
-            run_on_mcp_loop(lambda: task.shutdown(), timeout=15)
-        except Exception as e:
-            print(f"[mcp-server-shutdown] failed for {name}: {e}", file=sys.stderr, flush=True)
-        finally:
-            with _lock:
-                if _servers.get(name) is task:
-                    _servers.pop(name, None)
+        for key, task in entries:
+            try:
+                run_on_mcp_loop(lambda t=task: t.shutdown(), timeout=15)
+            except Exception as e:
+                print(f"[mcp-server-shutdown] failed for {name}: {e}", file=sys.stderr, flush=True)
+            finally:
+                with _lock:
+                    if _servers.get(key) is task:
+                        _servers.pop(key, None)
         return True
 
     def _shutdown_mcp_servers(self, names: list[str], _servers, _lock, run_on_mcp_loop) -> int:
@@ -631,7 +675,8 @@ class BridgeServer:
             return {"error": "name is required", "ok": False}
 
         with _lock:
-            task = _servers.get(name)
+            entries = _find_mcp_server_entries(_servers, name)
+            task = entries[0][1] if entries else None
 
         if not task and register_mcp_servers is not None:
             config = self._read_mcp_config(profile)
@@ -644,7 +689,8 @@ class BridgeServer:
                     except Exception as e:
                         return {"error": f"failed to connect server '{name}': {e}", "ok": False}
                 with _lock:
-                    task = _servers.get(name)
+                    entries = _find_mcp_server_entries(_servers, name)
+                    task = entries[0][1] if entries else None
 
         if not task:
             return {"error": f"server '{name}' is not connected", "ok": False}
@@ -674,11 +720,14 @@ class BridgeServer:
 
         with _lock:
             server_snapshot = list(_servers.items())
-        for sname, task in server_snapshot:
-            if sname not in profile_server_names:
+        seen_names: set[str] = set()
+        for raw_key, task in server_snapshot:
+            sname = _mcp_server_name(raw_key)
+            if sname not in profile_server_names or sname in seen_names:
                 continue
             if server_filter and sname != server_filter:
                 continue
+            seen_names.add(sname)
             registered = set(getattr(task, "_registered_tool_names", None) or [])
             tools = []
             srv_cfg = mcp_configs.get(sname, {}) if isinstance(mcp_configs.get(sname), dict) else {}

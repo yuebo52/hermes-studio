@@ -22,12 +22,13 @@ describe('Studio crash isolation wiring', () => {
     const listen = bootstrap.indexOf('await listenWithFallback(')
     const ready = bootstrap.indexOf('bootstrapReady = true', listen)
     const recovery = bootstrap.indexOf('recoverActiveRuns()', ready)
-    const versionCheck = bootstrap.indexOf('startVersionCheck()', recovery)
+    const gateways = bootstrap.indexOf('startProfileGatewaysInBackground(', recovery)
 
     expect(listen).toBeGreaterThan(-1)
     expect(ready).toBeGreaterThan(listen)
     expect(recovery).toBeGreaterThan(ready)
-    expect(versionCheck).toBeGreaterThan(recovery)
+    expect(gateways).toBeGreaterThan(recovery)
+    expect(bootstrap).not.toContain('startVersionCheck()')
   })
 
   it('reuses the Desktop-locked Hermes status during bootstrap', () => {

@@ -55,6 +55,7 @@ import {
   isWorkspaceListPathAllowed,
   normalizeWindowsWorkspacePath,
   useWindowsDriveWorkspaceMode,
+  workspaceBaseOverride,
 } from '../services/files/workspace-path'
 import { getGroupChatServer } from './group-chat'
 import { logger } from '../public/logging'
@@ -1880,9 +1881,19 @@ export async function listWorkspaceFolders(ctx: any) {
   }
 
   if (!existsSync(fullPath)) {
-    ctx.status = 404
-    ctx.body = { error: 'Path not found', folders: [] }
-    return
+    if (!subPath && workspaceBaseOverride()) {
+      try {
+        await mkdir(fullPath, { recursive: true })
+      } catch (err: any) {
+        ctx.status = 500
+        ctx.body = { error: err?.message || 'Failed to create workspace base directory' }
+        return
+      }
+    } else {
+      ctx.status = 404
+      ctx.body = { error: 'Path not found', folders: [] }
+      return
+    }
   }
 
   if (!await isWorkspaceListPathAllowed(fullPath, WORKSPACE_BASE, stat)) {
@@ -1945,17 +1956,28 @@ async function resolveWorkspaceFolderPath(ctx: any, inputPath: string) {
 
 export async function createWorkspaceFolder(ctx: any) {
   const { join } = await import('path')
+  const { existsSync } = await import('fs')
   const { mkdir } = await import('fs/promises')
   const { parentPath, name } = ctx.request.body as { parentPath?: string; name?: string }
   const folderName = String(name || '').trim()
+  const parentSubPath = String(parentPath || '').trim()
   if (invalidWorkspaceFolderName(folderName)) {
     ctx.status = 400
     ctx.body = { error: 'Invalid folder name' }
     return
   }
 
-  const resolvedParent = await resolveWorkspaceFolderPath(ctx, String(parentPath || ''))
+  const resolvedParent = await resolveWorkspaceFolderPath(ctx, parentSubPath)
   if (!resolvedParent) return
+  if (!parentSubPath && !existsSync(resolvedParent.fullPath) && workspaceBaseOverride()) {
+    try {
+      await mkdir(resolvedParent.fullPath, { recursive: true })
+    } catch (err: any) {
+      ctx.status = 500
+      ctx.body = { error: err?.message || 'Failed to create workspace base directory' }
+      return
+    }
+  }
   const targetPath = join(resolvedParent.fullPath, folderName)
   if (!isPathWithin(targetPath, resolvedParent.base)) {
     ctx.status = 403
@@ -1970,7 +1992,15 @@ export async function createWorkspaceFolder(ctx: any) {
 
   try {
     await mkdir(targetPath)
-    ctx.body = { ok: true }
+    const relPath = parentSubPath ? `${parentSubPath}/${folderName}` : folderName
+    ctx.body = {
+      ok: true,
+      folder: {
+        name: folderName,
+        path: relPath,
+        fullPath: targetPath,
+      },
+    }
   } catch (err: any) {
     ctx.status = err?.code === 'EEXIST' ? 409 : 500
     ctx.body = { error: err.message || 'Failed to create folder' }

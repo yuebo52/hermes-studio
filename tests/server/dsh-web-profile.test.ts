@@ -92,3 +92,46 @@ it('declares a version on every generated plugin manifest', async () => {
   expect(await readManifest(join(managementDir, 'package.json'))).toMatchObject({ name: 'studio-plugins', version: '0.0.0' })
   expect(await readManifest(join(managementDir, 'node_modules/studio-dsh-ui/package.json'))).toMatchObject({ name: 'studio-dsh-ui', version: '0.0.0' })
 })
+
+it('supports DSH 0.4.x array bundle patches and keeps @deepseek-ai/dsh-agent-preset rows enabled', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-web-v4-')); roots.push(root)
+  const sourceHome = join(root, 'native'), rootDir = join(root, 'private')
+  const cli = join(root, 'node_modules/@deepseek-ai/dsh')
+  const profile = join(sourceHome, 'profiles/web')
+  await Promise.all([join(cli, 'lib'), profile].map(path => mkdir(path, { recursive: true })))
+  const command = join(cli, 'lib/bin.js')
+  await writeFile(command, '')
+  await writeFile(join(cli, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh' }))
+
+  const baseDir = join(root, 'node_modules/@deepseek-ai/dsh-base')
+  await mkdir(baseDir, { recursive: true })
+  await writeFile(join(baseDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-base', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+  await writeFile(join(baseDir, 'cordis.patch.yml'), '- insert:\n  - id: agent-preset-registry\n    name: "@deepseek-ai/dsh-agent-preset-registry"\n    disabled: true\n')
+
+  const webDir = join(root, 'node_modules/@deepseek-ai/dsh-web-app')
+  await mkdir(join(webDir, 'presets'), { recursive: true })
+  await writeFile(join(webDir, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-web-app',
+    dsh: { bundle: { patch: ['./cordis.patch.yml', './presets/standard.patch.yml'] } },
+  }))
+  await writeFile(join(webDir, 'cordis.patch.yml'), '- insert:\n  - id: webserver\n    name: webserver\n- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard\n')
+  await writeFile(join(webDir, 'presets/standard.patch.yml'), '- insert:\n  - id: preset-standard\n    name: "@deepseek-ai/dsh-agent-preset"\n    config:\n      id: standard\n      plugins: []\n')
+
+  const acpDir = join(root, 'node_modules/@deepseek-ai/dsh-acp-app')
+  await mkdir(acpDir, { recursive: true })
+  await writeFile(join(acpDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-acp-app', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+  await writeFile(join(acpDir, 'cordis.patch.yml'), '[]\n')
+
+  const management = await prepareDshManagementProfile({ command, sourceHome, rootDir: join(rootDir, 'mgmt') })
+  const mgmtRows = parse(await readFile(management.patch, 'utf8'), { logLevel: 'silent' })
+  expect(mgmtRows.some((row: any) => row.id === 'agent-presets')).toBe(false)
+  expect(mgmtRows.some((row: any) => row.id === 'settings')).toBe(false)
+  expect(mgmtRows.some((row: any) => row.id === 'ui-sidebar' && row.disabled === true)).toBe(true)
+
+  const web = await prepareDshWebProfile({ command, sourceHome, rootDir: join(rootDir, 'acp') })
+  const webRows = parse(await readFile(web.patch, 'utf8'), { logLevel: 'silent' })
+  expect(webRows.some((row: any) => row.id === 'webserver' && row.disabled === true)).toBe(true)
+  expect(webRows.some((row: any) => row.id === 'preset-standard')).toBe(false)
+  expect(webRows.some((row: any) => row.id === 'agent-presets')).toBe(false)
+  expect(webRows.some((row: any) => row.id === 'agent-preset-registry')).toBe(false)
+})

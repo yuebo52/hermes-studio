@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { nativePluginEntries, readNativeDshPresetRoots, readNativeDshPluginInventory } from '../../packages/server/src/modules/coding-agents/services/dsh/plugin-inventory'
+import { nativePluginEntries, readNativeDshPresetRoots, readNativeDshPluginInventory, readRegistryDshPresets } from '../../packages/server/src/modules/coding-agents/services/dsh/plugin-inventory'
 const roots: string[] = []
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }) })
 it('reads the actual standard preset as 28 plugin entries, including nested groups and disabled providers', async () => {
@@ -45,4 +45,33 @@ it.skipIf(!process.env.DSH_NATIVE_REAL_BIN)('reads installed DSH native presets 
   const inventory = await readNativeDshPluginInventory(resolve(process.env.DSH_NATIVE_REAL_BIN!), join(tmpdir(), 'dsh-native-read-only-fixture'))
   expect(inventory.presets.find(p => p.id === 'standard')?.entries).toHaveLength(28)
   expect(inventory.presets.map(p => p.id)).toEqual(expect.arrayContaining(['standard', 'minimal', 'ptc', 'cordis']))
+})
+
+it('reads DSH 0.4.x registry presets from web-app array patch files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-registry-inventory-')); roots.push(root)
+  const home = join(root, 'home')
+  const registryDir = join(root, 'node_modules/@deepseek-ai/dsh-agent-preset-registry')
+  const webAppDir = join(root, 'node_modules/@deepseek-ai/dsh-web-app')
+  await Promise.all([home, registryDir, join(webAppDir, 'presets')].map(path => mkdir(path, { recursive: true })))
+  const installation = join(root, 'package.json')
+  await writeFile(installation, JSON.stringify({ name: '@deepseek-ai/dsh' }))
+  await writeFile(join(registryDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-agent-preset-registry', version: '0.4.0-rc.1' }))
+  await writeFile(join(webAppDir, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-web-app',
+    version: '0.4.0-rc.1',
+    dsh: { bundle: { patch: ['./cordis.patch.yml', './presets/standard.patch.yml', './presets/chat.patch.yml'] } },
+  }))
+  await writeFile(join(webAppDir, 'cordis.patch.yml'), '- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard\n    selectedDefault: chat\n')
+  await writeFile(join(webAppDir, 'presets/standard.patch.yml'), '- insert:\n  - id: preset-standard\n    name: "@deepseek-ai/dsh-agent-preset"\n    config:\n      id: standard\n      order: 1\n      plugins:\n        - id: tool-bash\n          name: "@deepseek-ai/dsh-tool-bash"\n          disabled: !!js process.platform === "win32"\n')
+  await writeFile(join(webAppDir, 'presets/chat.patch.yml'), '- insert:\n  - id: preset-chat\n    name: "@deepseek-ai/dsh-agent-preset"\n    config:\n      id: chat\n      order: 2\n      plugins: []\n')
+
+  const result = await readRegistryDshPresets(installation, home)
+  expect(result.packageVersion).toBe('0.4.0-rc.1')
+  expect(result.defaultPreset).toBe('chat')
+  expect(result.discovery).toBe('shipped-and-user-roots')
+  expect(result.presets.map(p => ({ id: p.id, isDefault: p.isDefault, trust: p.trust }))).toEqual([
+    { id: 'standard', isDefault: false, trust: 'system' },
+    { id: 'chat', isDefault: true, trust: 'system' },
+  ])
+  expect(result.presets[0].entries[0]).toMatchObject({ entryId: 'tool-bash', configuredEnabled: 'conditional' })
 })

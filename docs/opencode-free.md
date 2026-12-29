@@ -1,10 +1,11 @@
 # OpenCode Free
 
-Studio includes the native Hermes `opencode-free` provider without credentials
-or a custom-provider entry. It is listed on startup, including on installations
-that already have other provider catalog caches. The free catalog is public and
-shared across profiles; model visibility and aliases continue to use the existing
-Studio settings.
+Studio retains opt-in support for the native Hermes `opencode-free` provider
+without credentials or a custom-provider entry. Because the default public free
+models may become unavailable, Studio no longer auto-initializes this provider
+on startup and does not list it by default unless a profile explicitly
+configures `model.provider: opencode-free` in `config.yaml`. Model visibility
+and aliases continue to use the existing Studio settings.
 
 Startup does not modify Hermes `config.yaml`, `.env`, or the default model. Only
 an explicit default-model selection writes `model.provider: opencode-free` and

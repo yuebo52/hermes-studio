@@ -618,7 +618,7 @@ async function listProfilesForStatus(): Promise<HermesProfile[]> {
     profiles = listProfilesFromDisk(getActiveProfileName())
   } else {
     try {
-      profiles = await hermesCli.listProfiles()
+      profiles = await hermesCli.listProfiles({ fresh: true })
     } catch {
       profiles = listProfilesFromDisk(getActiveProfileName())
     }

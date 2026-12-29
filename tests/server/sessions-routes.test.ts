@@ -228,6 +228,20 @@ describe('session routes', () => {
     expect(setCategoryMock).toHaveBeenCalledWith(assignCtx)
   })
 
+  it('ignores x-hermes-profile header for global session category routes', async () => {
+    const { resolveRequestedProfile } = await import('../../packages/server/src/modules/studio/middleware/auth')
+    const makeCtx = (path: string): any => ({
+      path,
+      query: {},
+      request: { body: {} },
+      get: (header: string) => header.toLowerCase() === 'x-hermes-profile' ? 'research' : '',
+    })
+
+    expect(resolveRequestedProfile(makeCtx('/api/studio/session-categories'))).toBe('')
+    expect(resolveRequestedProfile(makeCtx('/api/studio/session-categories/1'))).toBe('')
+    expect(resolveRequestedProfile(makeCtx('/api/studio/sessions/session-1'))).toBe('research')
+  })
+
   it('delegates session count route before the session id route', async () => {
     const { sessionRoutes } = await import('../../packages/server/src/modules/studio/routes/sessions')
     const countLayer = sessionRoutes.stack.find((entry: any) => entry.path === '/api/studio/sessions/count')
