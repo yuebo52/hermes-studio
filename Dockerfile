@@ -57,6 +57,9 @@ RUN find node_modules -type f \( -name "*.map" -o -name "*.d.ts" -o -name "*.md"
 # ==========================================
 FROM ${BASE_IMAGE} AS production
 
+ARG FEISHU_PLUGIN_SHA=
+ARG FEISHU_PLUGIN_TARBALL_URL=
+
 USER root
 
 # 安装运行时必需的系统工具（如 unzip）并清理 apt 缓存
@@ -74,18 +77,25 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/bin ./bin
+COPY scripts/bundle-hermes-feishu.py /tmp/bundle-hermes-feishu.py
 
-# 预装运行时按需 Python 依赖（如 edge-tts==7.2.7、飞书 SDK lark-oapi==1.6.8）到基础 venv，并预编译字节码，
-# 避免新容器冷启动时多进程并发联网编译安装及首次导入耗时过长。
+# 确保运行时 Python 依赖满足最低兼容版本（不降级基础镜像已预装的更新版本），
+# 集成官方飞书通道插件（/opt/hermes/plugins/platforms/feishu），并预编译字节码。
 RUN if [ -x /opt/hermes/.venv/bin/python ]; then \
       mkdir -p /opt/data/lazy-packages; \
-      UV_BIN="$(command -v uv || find /opt/hermes/tools /opt/hermes/bin -maxdepth 2 -name uv -type f 2>/dev/null | head -n 1)"; \
-      if [ -n "$UV_BIN" ]; then \
-        "$UV_BIN" pip install --python /opt/hermes/.venv/bin/python --no-cache edge-tts==7.2.7 lark-oapi==1.6.8; \
-      elif [ -x /opt/hermes/.venv/bin/pip ]; then \
-        /opt/hermes/.venv/bin/pip install --no-cache-dir edge-tts==7.2.7 lark-oapi==1.6.8; \
+      MISSING_DEPS="$(/opt/hermes/.venv/bin/python -c 'import importlib.metadata as md, re; specs=[("edge-tts","edge-tts>=7.2.7",(7,2,7),None),("lark-oapi","lark-oapi>=1.7.5,<2",(1,7,5),(2,0,0)),("qrcode","qrcode>=7.4.2,<8",(7,4,2),(8,0,0))]; p=lambda s: tuple((list(map(int,re.findall(r"\d+",s.split("-",1)[0].split("+",1)[0])))+[0,0,0])[:3]); out=[]; [out.append(spec) for n,spec,lo,hi in specs if not ((lambda v: v is not None and p(v)>=lo and (hi is None or p(v)<hi))((lambda: (md.version(n)))() if n in {d.metadata.get("Name","").lower().replace("_","-") for d in md.distributions() if d.metadata.get("Name")} else None))]; print(" ".join(out))')"; \
+      if [ -n "$MISSING_DEPS" ]; then \
+        UV_BIN="$(command -v uv || find /opt/hermes/tools /opt/hermes/bin -maxdepth 2 -name uv -type f 2>/dev/null | head -n 1)"; \
+        if [ -n "$UV_BIN" ]; then \
+          "$UV_BIN" pip install --python /opt/hermes/.venv/bin/python --no-cache $MISSING_DEPS; \
+        elif [ -x /opt/hermes/.venv/bin/pip ]; then \
+          /opt/hermes/.venv/bin/pip install --no-cache-dir $MISSING_DEPS; \
+        fi; \
       fi; \
-      /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/.venv /app/dist/server/agent-bridge/python >/dev/null 2>&1 || true; \
+      FEISHU_PLUGIN_SHA="$FEISHU_PLUGIN_SHA" FEISHU_PLUGIN_TARBALL_URL="$FEISHU_PLUGIN_TARBALL_URL" \
+        /opt/hermes/.venv/bin/python /tmp/bundle-hermes-feishu.py; \
+      rm -f /tmp/bundle-hermes-feishu.py; \
+      /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/.venv /opt/hermes/plugins/platforms/feishu /opt/hermes/hermes_cli/left_core_migration/homes.py /app/dist/server/agent-bridge/python >/dev/null 2>&1 || true; \
     fi
 
 
