@@ -373,6 +373,23 @@ class BridgeServer:
         if action == "destroy":
             return self.pool.destroy(str(req.get("session_id") or ""))
 
+        if action == "delete_session":
+            session_id = str(req.get("session_id") or "").strip()
+            if not session_id:
+                raise ValueError("session_id is required")
+            return self._delete_session(session_id, req.get("profile"))
+
+        if action == "delete_sessions":
+            raw_ids = req.get("session_ids")
+            if not isinstance(raw_ids, list):
+                raise ValueError("session_ids must be a list")
+            session_ids = list(dict.fromkeys(
+                str(sid or "").strip()
+                for sid in raw_ids
+                if str(sid or "").strip()
+            ))
+            return self._delete_sessions(session_ids, req.get("profile"))
+
         if action == "destroy_all":
             return self.pool.destroy_all()
 
@@ -390,6 +407,108 @@ class BridgeServer:
             return self._handle_mcp_action(action, req, req.get("profile"))
 
         raise ValueError(f"unknown action: {action}")
+
+    # ───── Fast Session Deletion (reuses warm worker process) ─────
+
+    def _delete_session(self, session_id: str, profile: str | None = None) -> dict[str, Any]:
+        result = self._delete_sessions([session_id], profile)
+        if session_id in result["deleted"]:
+            return {"deleted": True, "session_id": session_id}
+        if result["failed"]:
+            return {
+                "deleted": False,
+                "session_id": session_id,
+                "error": result["failed"][0]["error"],
+            }
+        return {"deleted": False, "not_found": True, "session_id": session_id}
+
+    def _delete_sessions(self, session_ids: list[str], profile: str | None = None) -> dict[str, Any]:
+        deleted: list[str] = []
+        not_found: list[str] = []
+        failed: list[dict[str, str]] = []
+        if not session_ids:
+            return {"deleted": deleted, "not_found": not_found, "failed": failed}
+
+        for sid in session_ids:
+            try:
+                self.pool.destroy(sid)
+            except Exception:
+                pass
+
+        try:
+            _ensure_agent_imports()
+        except RuntimeError:
+            pass
+
+        original = _apply_profile_env(profile)
+        try:
+            home_dir = _profile_home(profile)
+            db_path = home_dir / "state.db"
+            if not db_path.exists():
+                return {"deleted": deleted, "not_found": list(session_ids), "failed": failed}
+
+            try:
+                from contextlib import ExitStack
+                from persistence_assembly import open_persistence, profile_scope
+                from session_retention import after_sessions_removed
+                from gateway.session_ingress_media import native_inputs_root
+                has_persistence_assembly = True
+            except ImportError:
+                has_persistence_assembly = False
+
+            if has_persistence_assembly:
+                sessions_dir = home_dir / "sessions"
+                media_root = str(native_inputs_root())
+                with ExitStack() as stack:
+                    persistence = stack.enter_context(
+                        open_persistence(profile_scope(home=home_dir), eager=True)
+                    )
+                    for sid in session_ids:
+                        try:
+                            resolved = persistence.sessions.resolve_id(sid)
+                            if not resolved:
+                                not_found.append(sid)
+                                continue
+                            removed = persistence.sessions.delete(
+                                resolved,
+                                refuse_guarded=True,
+                                media_root=media_root,
+                            )
+                            after_sessions_removed(
+                                persistence,
+                                persistence.scope.profile_dir,
+                                removed,
+                                reason="delete",
+                                primary=resolved,
+                                sessions_dir=sessions_dir,
+                            )
+                            if removed:
+                                deleted.append(sid)
+                            else:
+                                not_found.append(sid)
+                        except Exception as exc:
+                            failed.append({"id": sid, "error": str(exc)})
+            else:
+                from hermes_state import SessionDB
+                db = SessionDB(db_path=db_path)
+                try:
+                    for sid in session_ids:
+                        try:
+                            ok = db.delete_session(sid)
+                            if ok:
+                                deleted.append(sid)
+                            else:
+                                not_found.append(sid)
+                        except Exception as exc:
+                            failed.append({"id": sid, "error": str(exc)})
+                finally:
+                    close = getattr(db, "close", None)
+                    if callable(close):
+                        close()
+        finally:
+            _restore_profile_env(original)
+
+        return {"deleted": deleted, "not_found": not_found, "failed": failed}
 
     # ───── MCP Management Methods (for BridgeServer worker process) ─────
 

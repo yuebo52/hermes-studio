@@ -83,7 +83,7 @@ COPY scripts/bundle-hermes-feishu.py /tmp/bundle-hermes-feishu.py
 # 集成官方飞书通道插件（/opt/hermes/plugins/platforms/feishu），并预编译字节码。
 RUN if [ -x /opt/hermes/.venv/bin/python ]; then \
       mkdir -p /opt/data/lazy-packages; \
-      MISSING_DEPS="$(/opt/hermes/.venv/bin/python -c 'import importlib.metadata as md, re; specs=[("edge-tts","edge-tts>=7.2.7",(7,2,7),None),("lark-oapi","lark-oapi>=1.7.5,<2",(1,7,5),(2,0,0)),("qrcode","qrcode>=7.4.2,<8",(7,4,2),(8,0,0))]; p=lambda s: tuple((list(map(int,re.findall(r"\d+",s.split("-",1)[0].split("+",1)[0])))+[0,0,0])[:3]); out=[]; [out.append(spec) for n,spec,lo,hi in specs if not ((lambda v: v is not None and p(v)>=lo and (hi is None or p(v)<hi))((lambda: (md.version(n)))() if n in {d.metadata.get("Name","").lower().replace("_","-") for d in md.distributions() if d.metadata.get("Name")} else None))]; print(" ".join(out))')"; \
+      MISSING_DEPS="$(/opt/hermes/.venv/bin/python -c 'import importlib.metadata as md, re; specs=[("edge-tts","edge-tts>=7.2.7",(7,2,7),None),("lark-oapi","lark-oapi>=1.7.5,<2",(1,7,5),(2,0,0)),("qrcode","qrcode>=7.4.2,<8",(7,4,2),(8,0,0))]; p=lambda s: tuple((list(map(int,re.findall(r"[0-9]+",s.split("-",1)[0].split("+",1)[0])))+[0,0,0])[:3]); out=[]; [out.append(spec) for n,spec,lo,hi in specs if not ((lambda v: v is not None and p(v)>=lo and (hi is None or p(v)<hi))((lambda: (md.version(n)))() if n in {d.metadata.get("Name","").lower().replace("_","-") for d in md.distributions() if d.metadata.get("Name")} else None))]; print(" ".join(out))')"; \
       if [ -n "$MISSING_DEPS" ]; then \
         UV_BIN="$(command -v uv || find /opt/hermes/tools /opt/hermes/bin -maxdepth 2 -name uv -type f 2>/dev/null | head -n 1)"; \
         if [ -n "$UV_BIN" ]; then \

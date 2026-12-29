@@ -313,11 +313,25 @@ class BridgeBroker:
             )
             return self._forward(profile, req, worker_key)
 
-        if action in {"interrupt", "request_boundary_interrupt", "steer", "command", "switch_session_model", "goal_evaluate", "goal_pause", "status", "get_history", "get_session_title", "destroy"}:
+        if action == "delete_sessions":
+            profile = self._normalize_profile(req.get("profile"))
+            resp = self._forward(profile, req)
+            if isinstance(resp, dict):
+                deleted_ids = resp.get("deleted")
+                if isinstance(deleted_ids, list):
+                    with self._lock:
+                        for sid in deleted_ids:
+                            sid_str = str(sid or "").strip()
+                            if sid_str:
+                                self._session_profile.pop(sid_str, None)
+                                self._session_worker_key.pop(sid_str, None)
+            return resp
+
+        if action in {"interrupt", "request_boundary_interrupt", "steer", "command", "switch_session_model", "goal_evaluate", "goal_pause", "status", "get_history", "get_session_title", "destroy", "delete_session"}:
             session_id = str(req.get("session_id") or "")
             profile, worker_key = self._route_for_session(session_id, req.get("profile"), req.get("worker_key") if "worker_key" in req else None)
             resp = self._forward(profile, req, worker_key)
-            if action == "destroy":
+            if action in {"destroy", "delete_session"}:
                 with self._lock:
                     self._session_profile.pop(session_id, None)
                     self._session_worker_key.pop(session_id, None)

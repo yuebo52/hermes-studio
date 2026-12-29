@@ -125,6 +125,19 @@ export interface AgentBridgeSessionTitle extends AgentBridgeResponse {
   title: string
 }
 
+export interface AgentBridgeDeleteSessionResult extends AgentBridgeResponse {
+  deleted: boolean
+  session_id: string
+  not_found?: boolean
+  error?: string
+}
+
+export interface AgentBridgeDeleteSessionsResult extends AgentBridgeResponse {
+  deleted: string[]
+  not_found: string[]
+  failed: Array<{ id: string; error: string }>
+}
+
 export interface AgentBridgeContextEstimate extends AgentBridgeResponse {
   session_id: string
   token_count?: number | null
@@ -599,6 +612,30 @@ export class AgentBridgeClient {
       ...(provider ? { provider } : {}),
       ...(profile ? { profile } : {}),
     })
+  }
+
+  deleteSession(
+    sessionId: string,
+    profile?: string,
+    options: AgentBridgeRequestOptions = {},
+  ): Promise<AgentBridgeDeleteSessionResult> {
+    return this.request<AgentBridgeDeleteSessionResult>({
+      action: 'delete_session',
+      session_id: sessionId,
+      ...(profile ? { profile } : {}),
+    }, options)
+  }
+
+  deleteSessions(
+    sessionIds: string[],
+    profile?: string,
+    options: AgentBridgeRequestOptions = {},
+  ): Promise<AgentBridgeDeleteSessionsResult> {
+    return this.request<AgentBridgeDeleteSessionsResult>({
+      action: 'delete_sessions',
+      session_ids: sessionIds,
+      ...(profile ? { profile } : {}),
+    }, options)
   }
 
   goalEvaluate(sessionId: string, finalResponse: string, profile?: string): Promise<AgentBridgeGoalEvaluation> {

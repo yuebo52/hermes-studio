@@ -2316,8 +2316,10 @@ export const useChatStore = defineStore('chat', () => {
 
   async function deleteSession(sessionId: string): Promise<boolean> {
     const target = sessions.value.find(s => s.id === sessionId)
-    const ok = await deleteSessionApi(sessionId, target?.profile)
-    if (!ok) return false
+    if (target?.isLocalOnly !== true) {
+      const ok = await deleteSessionApi(sessionId, target?.profile)
+      if (!ok) return false
+    }
     setBackgroundPending(sessionId, 0)
     sessions.value = sessions.value.filter(s => s.id !== sessionId)
     clearMessageReference(sessionId)

@@ -1,6 +1,14 @@
+export interface BatchHermesSessionDeleteResult {
+  deleted: string[]
+  failed: Array<{ id: string; error: string }>
+}
+
 export interface SessionAgentRuntimeDependencies {
   getAvailableModelGroups?: (profile: string) => Promise<any[]>
   deleteHermesSessionForProfile: (...args: any[]) => Promise<boolean>
+  deleteHermesSessionsForProfile?: (sessionIds: string[], profile: string) => Promise<BatchHermesSessionDeleteResult>
+  hasExactHermesSessionForProfile?: (sessionId: string, profile: string) => Promise<boolean>
+  findExistingHermesSessionIdsForProfile?: (sessionIds: string[], profile: string) => Promise<Set<string>>
   getHermesCliSession: (...args: any[]) => Promise<any>
   getHermesModelContextLength: (...args: any[]) => number
   getHermesSessionDetail: (...args: any[]) => Promise<any>
@@ -27,6 +35,54 @@ function configured(): SessionAgentRuntimeDependencies {
 }
 
 export const deleteHermesSessionForProfile = (...args: any[]): Promise<boolean> => configured().deleteHermesSessionForProfile(...args)
+
+export const deleteHermesSessionsForProfile = async (
+  sessionIds: string[],
+  profile: string,
+): Promise<BatchHermesSessionDeleteResult> => {
+  const deps = configured()
+  if (typeof deps.deleteHermesSessionsForProfile === 'function') {
+    return deps.deleteHermesSessionsForProfile(sessionIds, profile)
+  }
+  const deleted: string[] = []
+  const failed: Array<{ id: string; error: string }> = []
+  for (const id of sessionIds) {
+    try {
+      const ok = await deps.deleteHermesSessionForProfile(id, profile)
+      if (ok) deleted.push(id)
+      else failed.push({ id, error: 'Failed to delete Hermes session' })
+    } catch (err: any) {
+      failed.push({ id, error: err?.message || 'Failed to delete Hermes session' })
+    }
+  }
+  return { deleted, failed }
+}
+
+export const hasExactHermesSessionForProfile = async (
+  sessionId: string,
+  profile: string,
+): Promise<boolean> => {
+  const deps = configured()
+  if (typeof deps.hasExactHermesSessionForProfile === 'function') {
+    return deps.hasExactHermesSessionForProfile(sessionId, profile)
+  }
+  return Boolean(await deps.getExactHermesSessionDetailForProfile(sessionId, profile))
+}
+
+export const findExistingHermesSessionIdsForProfile = async (
+  sessionIds: string[],
+  profile: string,
+): Promise<Set<string>> => {
+  const deps = configured()
+  if (typeof deps.findExistingHermesSessionIdsForProfile === 'function') {
+    return deps.findExistingHermesSessionIdsForProfile(sessionIds, profile)
+  }
+  const existing = new Set<string>()
+  for (const id of sessionIds) {
+    if (await hasExactHermesSessionForProfile(id, profile)) existing.add(id)
+  }
+  return existing
+}
 export const getHermesCliSession = (...args: any[]): Promise<any> => configured().getHermesCliSession(...args)
 export const getHermesModelContextLength = (...args: any[]): number => configured().getHermesModelContextLength(...args)
 export const getHermesSessionDetail = (...args: any[]): Promise<any> => configured().getHermesSessionDetail(...args)

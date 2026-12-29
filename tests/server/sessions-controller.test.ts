@@ -12,6 +12,9 @@ const listSessionSummaryGroupsMock = vi.fn()
 const getSessionDetailFromDbMock = vi.fn()
 const getSessionDetailFromDbWithProfileMock = vi.fn()
 const getExactSessionDetailFromDbWithProfileMock = vi.fn()
+const hasExactHermesSessionForProfileMock = vi.fn()
+const findExistingHermesSessionIdsForProfileMock = vi.fn()
+const deleteHermesSessionsForProfileMock = vi.fn()
 const getUsageStatsFromDbMock = vi.fn()
 const getSessionMock = vi.fn()
 const deleteHermesSessionForProfileMock = vi.fn()
@@ -222,6 +225,9 @@ vi.mock('../../packages/server/src/modules/studio/services/context-compressor/ex
 
 vi.mock('../../packages/server/src/modules/studio/public/session-agent-runtime', () => ({
   deleteHermesSessionForProfile: deleteHermesSessionForProfileMock,
+  deleteHermesSessionsForProfile: deleteHermesSessionsForProfileMock,
+  hasExactHermesSessionForProfile: hasExactHermesSessionForProfileMock,
+  findExistingHermesSessionIdsForProfile: findExistingHermesSessionIdsForProfileMock,
   getHermesCliSession: getSessionMock,
   getHermesModelContextLength: vi.fn(),
   getHermesSessionDetail: getSessionDetailFromDbMock,
@@ -262,6 +268,9 @@ describe('session conversations controller', () => {
     getSessionDetailFromDbMock.mockReset()
     getSessionDetailFromDbWithProfileMock.mockReset()
     getExactSessionDetailFromDbWithProfileMock.mockReset()
+    hasExactHermesSessionForProfileMock.mockReset()
+    findExistingHermesSessionIdsForProfileMock.mockReset()
+    deleteHermesSessionsForProfileMock.mockReset()
     getUsageStatsFromDbMock.mockReset()
     getSessionMock.mockReset()
     deleteHermesSessionForProfileMock.mockReset()
@@ -2209,14 +2218,15 @@ describe('session conversations controller', () => {
   it('deletes a current-profile Hermes history session even when no local Web UI session exists', async () => {
     getActiveProfileNameMock.mockReturnValue('travel')
     getSessionMock.mockReturnValue(null)
-    getExactSessionDetailFromDbWithProfileMock.mockResolvedValue({ id: 'history-only', messages: [] })
+    hasExactHermesSessionForProfileMock.mockResolvedValue(true)
     deleteHermesSessionForProfileMock.mockResolvedValue(true)
 
     const mod = await import('../../packages/server/src/modules/studio/controllers/sessions')
     const ctx: any = { params: { id: 'history-only' }, body: null }
     await mod.remove(ctx)
 
-    expect(getExactSessionDetailFromDbWithProfileMock).toHaveBeenCalledWith('history-only', 'travel')
+    expect(hasExactHermesSessionForProfileMock).toHaveBeenCalledWith('history-only', 'travel')
+    expect(getExactSessionDetailFromDbWithProfileMock).not.toHaveBeenCalled()
     expect(deleteHermesSessionForProfileMock).toHaveBeenCalledWith('history-only', 'travel')
     expect(localDeleteSessionMock).not.toHaveBeenCalled()
     expect(ctx.body).toEqual({
@@ -2239,6 +2249,7 @@ describe('session conversations controller', () => {
     await mod.remove(ctx)
 
     expect(codingAgentRunManagerMock.stop).toHaveBeenCalledWith('codex-session', { reportClosed: false })
+    expect(hasExactHermesSessionForProfileMock).not.toHaveBeenCalled()
     expect(getExactSessionDetailFromDbWithProfileMock).not.toHaveBeenCalled()
     expect(deleteHermesSessionForProfileMock).not.toHaveBeenCalled()
     expect(localDeleteSessionMock).toHaveBeenCalledWith('codex-session')
@@ -2249,14 +2260,17 @@ describe('session conversations controller', () => {
     })
   })
 
-  it('batch deletes sessions from their requested profiles', async () => {
+  it('batch deletes sessions from their requested profiles once per profile', async () => {
     listUserProfilesMock.mockReturnValue([{ profile_name: 'default' }, { profile_name: 'travel' }])
     getSessionMock.mockImplementation((id: string) => ({
       id,
       profile: id === 'travel-session' ? 'travel' : 'default',
     }))
-    getExactSessionDetailFromDbWithProfileMock.mockResolvedValue({ id: 'matched', messages: [] })
-    deleteHermesSessionForProfileMock.mockResolvedValue(true)
+    findExistingHermesSessionIdsForProfileMock.mockImplementation(async (ids: string[]) => new Set(ids))
+    deleteHermesSessionsForProfileMock.mockImplementation(async (ids: string[]) => ({
+      deleted: ids,
+      failed: [],
+    }))
     localDeleteSessionMock.mockReturnValue(true)
 
     const mod = await import('../../packages/server/src/modules/studio/controllers/sessions')
@@ -2265,6 +2279,7 @@ describe('session conversations controller', () => {
         body: {
           sessions: [
             { id: 'default-session', profile: 'default' },
+            { id: 'default-session-2', profile: 'default' },
             { id: 'travel-session', profile: 'travel' },
           ],
         },
@@ -2276,13 +2291,18 @@ describe('session conversations controller', () => {
     }
     await mod.batchRemove(ctx)
 
-    expect(getExactSessionDetailFromDbWithProfileMock).toHaveBeenCalledWith('default-session', 'default')
-    expect(getExactSessionDetailFromDbWithProfileMock).toHaveBeenCalledWith('travel-session', 'travel')
-    expect(deleteHermesSessionForProfileMock).toHaveBeenCalledWith('default-session', 'default')
-    expect(deleteHermesSessionForProfileMock).toHaveBeenCalledWith('travel-session', 'travel')
+    expect(getExactSessionDetailFromDbWithProfileMock).not.toHaveBeenCalled()
+    expect(findExistingHermesSessionIdsForProfileMock).toHaveBeenCalledTimes(2)
+    expect(findExistingHermesSessionIdsForProfileMock).toHaveBeenCalledWith(['default-session', 'default-session-2'], 'default')
+    expect(findExistingHermesSessionIdsForProfileMock).toHaveBeenCalledWith(['travel-session'], 'travel')
+    expect(deleteHermesSessionsForProfileMock).toHaveBeenCalledTimes(2)
+    expect(deleteHermesSessionsForProfileMock).toHaveBeenCalledWith(['default-session', 'default-session-2'], 'default')
+    expect(deleteHermesSessionsForProfileMock).toHaveBeenCalledWith(['travel-session'], 'travel')
+    expect(deleteHermesSessionForProfileMock).not.toHaveBeenCalled()
     expect(localDeleteSessionMock).toHaveBeenCalledWith('default-session')
+    expect(localDeleteSessionMock).toHaveBeenCalledWith('default-session-2')
     expect(localDeleteSessionMock).toHaveBeenCalledWith('travel-session')
-    expect(ctx.body).toMatchObject({ ok: true, deleted: 2, failed: 0, hermesDeleted: 2 })
+    expect(ctx.body).toMatchObject({ ok: true, deleted: 3, failed: 0, hermesDeleted: 3 })
   })
 
   it('batch deletes local coding-agent sessions without invoking Hermes CLI deletion', async () => {
@@ -2305,6 +2325,8 @@ describe('session conversations controller', () => {
     await mod.batchRemove(ctx)
 
     expect(codingAgentRunManagerMock.stop).toHaveBeenCalledWith('codex-session', { reportClosed: false })
+    expect(findExistingHermesSessionIdsForProfileMock).not.toHaveBeenCalled()
+    expect(deleteHermesSessionsForProfileMock).not.toHaveBeenCalled()
     expect(getExactSessionDetailFromDbWithProfileMock).not.toHaveBeenCalled()
     expect(deleteHermesSessionForProfileMock).not.toHaveBeenCalled()
     expect(localDeleteSessionMock).toHaveBeenCalledWith('codex-session')

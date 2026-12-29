@@ -820,6 +820,59 @@ export async function getSessionDetailPaginatedFromDbWithProfile(
   }
 }
 
+export async function hasExactSessionInDbWithProfile(sessionId: string, profile: string): Promise<boolean> {
+  const id = String(sessionId || '').trim()
+  if (!id) return false
+  const dbPath = sessionDbPathForProfile(profile)
+  if (!existsSync(dbPath)) return false
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+  try {
+    const row = db.prepare(`
+      SELECT 1 FROM sessions
+      WHERE id = ?
+        AND source != 'tool'
+        AND id NOT LIKE 'compress_%'
+      LIMIT 1
+    `).get(id)
+    return Boolean(row)
+  } finally {
+    db.close()
+  }
+}
+
+export async function findExistingSessionIdsInDbWithProfile(
+  sessionIds: string[],
+  profile: string,
+): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(sessionIds.map(id => String(id || '').trim()).filter(Boolean)))
+  const existing = new Set<string>()
+  if (uniqueIds.length === 0) return existing
+  const dbPath = sessionDbPathForProfile(profile)
+  if (!existsSync(dbPath)) return existing
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+  try {
+    const chunkSize = 400
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = db.prepare(`
+        SELECT id FROM sessions
+        WHERE id IN (${placeholders})
+          AND source != 'tool'
+          AND id NOT LIKE 'compress_%'
+      `).all(...chunk) as Array<{ id?: unknown }>
+      for (const row of rows) {
+        if (typeof row?.id === 'string' && row.id) existing.add(row.id)
+      }
+    }
+    return existing
+  } finally {
+    db.close()
+  }
+}
+
 export async function getExactSessionDetailFromDbWithProfile(sessionId: string, profile: string): Promise<HermesSessionDetailRow | null> {
   const { DatabaseSync } = await import('node:sqlite')
   const dbPath = sessionDbPathForProfile(profile)

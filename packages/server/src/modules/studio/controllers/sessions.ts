@@ -5,6 +5,8 @@ import { sessionShareService } from '../services/session-shares/service'
 import { getSessionTaskPlans } from '../services/task-plans'
 import {
   deleteHermesSessionForProfile,
+  deleteHermesSessionsForProfile,
+  findExistingHermesSessionIdsForProfile,
   getHermesCliSession,
   getHermesModelContextLength,
   getHermesSessionDetail,
@@ -12,6 +14,7 @@ import {
   getHermesSessionDetailPaginatedForProfile,
   getExactHermesSessionDetailForProfile,
   getHermesUsageStats,
+  hasExactHermesSessionForProfile,
   listHermesSessionSummaries,
   listHermesSessionSummaryGroups,
   notifyHermesSessionModelChanged,
@@ -268,6 +271,13 @@ function hasProfileOnDisk(profile: string): boolean {
   return listProfileNamesFromDisk().includes(profile || 'default')
 }
 
+async function hermesSessionExistsForProfile(sessionId: string, profile: string): Promise<boolean> {
+  if (typeof hasExactHermesSessionForProfile === 'function') {
+    return hasExactHermesSessionForProfile(sessionId, profile)
+  }
+  return Boolean(await getExactHermesSessionDetailForProfile(sessionId, profile))
+}
+
 async function deleteHermesSessionIfPresent(sessionId: string, profile?: string | null): Promise<HermesDeleteResult> {
   const targetProfile = profile || 'default'
   if (!isHermesAgentAvailable()) {
@@ -278,8 +288,8 @@ async function deleteHermesSessionIfPresent(sessionId: string, profile?: string 
   }
 
   try {
-    const hermesSession = await getExactHermesSessionDetailForProfile(sessionId, targetProfile)
-    if (!hermesSession) {
+    const exists = await hermesSessionExistsForProfile(sessionId, targetProfile)
+    if (!exists) {
       return { attempted: false, deleted: false, profile: targetProfile }
     }
 
@@ -1343,6 +1353,17 @@ export async function batchRemove(ctx: any) {
     hermesErrors: [] as Array<{ id: string; profile?: string; error: string }>
   }
 
+  const hermesAvailable = isHermesAgentAvailable()
+  const availableProfiles = new Set(listProfileNamesFromDisk())
+  const eligibleTargets: Array<{
+    id: string
+    targetProfile: string | undefined
+    resolvedProfile: string
+    existing: ReturnType<typeof localGetSession>
+    codingAgentSession: boolean
+  }> = []
+  const hermesIdsByProfile = new Map<string, Set<string>>()
+
   for (const target of targets) {
     const { id } = target
     const existing = localGetSession(id)
@@ -1360,9 +1381,76 @@ export async function batchRemove(ctx: any) {
 
     const codingAgentSession = isCodingAgentSession(existing)
     if (codingAgentSession) stopCodingAgentSessionRun(id, { reportClosed: false })
-    const hermes = codingAgentSession
-      ? { attempted: false, deleted: false, profile: targetProfile || 'default' }
-      : await deleteHermesSessionIfPresent(id, targetProfile)
+
+    const resolvedProfile = targetProfile || 'default'
+    eligibleTargets.push({ id, targetProfile, resolvedProfile, existing, codingAgentSession })
+    if (!codingAgentSession && hermesAvailable && availableProfiles.has(resolvedProfile)) {
+      let bucket = hermesIdsByProfile.get(resolvedProfile)
+      if (!bucket) {
+        bucket = new Set<string>()
+        hermesIdsByProfile.set(resolvedProfile, bucket)
+      }
+      bucket.add(id)
+    }
+  }
+
+  const hermesResults = new Map<string, HermesDeleteResult>()
+  const resultKey = (profile: string, id: string) => `${profile}\u0000${id}`
+
+  for (const [profile, idSet] of hermesIdsByProfile.entries()) {
+    const ids = Array.from(idSet)
+    try {
+      if (typeof findExistingHermesSessionIdsForProfile === 'function' && typeof deleteHermesSessionsForProfile === 'function') {
+        const presentSet = await findExistingHermesSessionIdsForProfile(ids, profile)
+        const presentIds = ids.filter(id => presentSet.has(id))
+        for (const id of ids) {
+          if (!presentSet.has(id)) {
+            hermesResults.set(resultKey(profile, id), { attempted: false, deleted: false, profile })
+          }
+        }
+        if (presentIds.length > 0) {
+          const batchResult = await deleteHermesSessionsForProfile(presentIds, profile)
+          const deletedSet = new Set(batchResult.deleted || [])
+          const failedMap = new Map((batchResult.failed || []).map(item => [item.id, item.error]))
+          for (const id of presentIds) {
+            if (deletedSet.has(id)) {
+              hermesResults.set(resultKey(profile, id), { attempted: true, deleted: true, profile })
+            } else {
+              hermesResults.set(resultKey(profile, id), {
+                attempted: true,
+                deleted: false,
+                profile,
+                error: failedMap.get(id) || 'Failed to delete Hermes session',
+              })
+            }
+          }
+        }
+      } else {
+        for (const id of ids) {
+          const res = await deleteHermesSessionIfPresent(id, profile)
+          hermesResults.set(resultKey(profile, id), res)
+        }
+      }
+    } catch (err: any) {
+      const message = err?.message || 'Failed to inspect Hermes session'
+      logger.warn({ err, profile, count: ids.length }, 'Hermes Session: batch profile delete skipped')
+      for (const id of ids) {
+        hermesResults.set(resultKey(profile, id), {
+          attempted: true,
+          deleted: false,
+          profile,
+          error: message,
+        })
+      }
+    }
+  }
+
+  for (const item of eligibleTargets) {
+    const { id, targetProfile, resolvedProfile, existing, codingAgentSession } = item
+    const hermes: HermesDeleteResult = codingAgentSession
+      ? { attempted: false, deleted: false, profile: resolvedProfile }
+      : hermesResults.get(resultKey(resolvedProfile, id)) || { attempted: false, deleted: false, profile: resolvedProfile }
+
     if (hermes.deleted) {
       results.hermesDeleted++
     } else if (hermes.attempted && hermes.error) {

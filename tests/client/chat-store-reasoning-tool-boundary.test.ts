@@ -1056,4 +1056,19 @@ describe('chat store reasoning/tool boundaries', () => {
     expect(store.sessions).toEqual([session])
     expect(store.activeSessionId).toBe('session-1')
   })
+
+  it('skips the backend DELETE call for unsaved local-only draft sessions', async () => {
+    const store = useChatStore()
+    const draft = { ...makeSession(), id: 'draft-1', isLocalOnly: true }
+    const saved = { ...makeSession(), id: 'session-2' }
+    store.sessions = [draft, saved]
+    store.activeSessionId = 'session-2'
+    store.activeSession = saved
+    sessionsApi.deleteSession.mockClear()
+
+    await expect(store.deleteSession('draft-1')).resolves.toBe(true)
+
+    expect(sessionsApi.deleteSession).not.toHaveBeenCalled()
+    expect(store.sessions.map(s => s.id)).toEqual(['session-2'])
+  })
 })
