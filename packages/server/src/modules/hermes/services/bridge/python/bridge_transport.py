@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import locale
@@ -209,10 +210,30 @@ def _worker_endpoint(key: str, namespace: str | None = None) -> str:
 
 def _connect_bridge_socket(endpoint: str, timeout: float) -> socket.socket:
     if endpoint.startswith("ipc://"):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect(endpoint.removeprefix("ipc://"))
-        return sock
+        sock_path = endpoint.removeprefix("ipc://")
+        deadline = time.monotonic() + max(0.0, timeout)
+        backoff = 0.005
+        while True:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                remaining = deadline - time.monotonic()
+                sock.settimeout(timeout if timeout <= 0 else max(0.05, remaining))
+                sock.connect(sock_path)
+                sock.settimeout(timeout)
+                return sock
+            except OSError as exc:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"timed out connecting to bridge socket {endpoint}") from exc
+                    time.sleep(min(backoff, remaining))
+                    backoff = min(backoff * 2, 0.05)
+                    continue
+                raise
     parsed = urlparse(endpoint)
     if parsed.scheme != "tcp":
         raise RuntimeError(f"unsupported endpoint scheme: {endpoint}")

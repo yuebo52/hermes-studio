@@ -518,7 +518,7 @@ class BridgeBroker:
         restore_signals = _install_stop_signal_handlers(self._stop)
         atexit.register(self.stop)
         try:
-            server.listen(64)
+            server.listen(128)
             server.settimeout(0.2)
             print(json.dumps({"event": "ready", "endpoint": self.endpoint, "mode": "broker"}), flush=True)
 
@@ -529,6 +529,7 @@ class BridgeBroker:
                     except socket.timeout:
                         self._gc_idle_workers()
                         continue
+                    conn.settimeout(None)
                     threading.Thread(
                         target=self._handle_connection,
                         args=(conn,),

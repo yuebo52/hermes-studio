@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -7,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -89,12 +91,17 @@ def _resolve_mcp_runtime() -> tuple[Any, Any, Any, Any, Any]:
 class BridgeServer:
     IDLE_TIMEOUT_SECONDS = 30 * 60  # 30 minutes
     GC_INTERVAL_SECONDS = 60  # check every minute
+    MAX_REQUEST_WORKERS = 16
 
     def __init__(self, endpoint: str) -> None:
         self.endpoint = endpoint
         self.pool = AgentPool()
         self._stop = threading.Event()
         self._last_gc = time.time()
+        self._env_lock = threading.RLock()
+
+    def _profile_env_lock(self):
+        return getattr(self, "_env_lock", None) or contextlib.nullcontext()
 
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
         action = str(req.get("action") or "").strip()
@@ -440,73 +447,74 @@ class BridgeServer:
         except RuntimeError:
             pass
 
-        original = _apply_profile_env(profile)
-        try:
-            home_dir = _profile_home(profile)
-            db_path = home_dir / "state.db"
-            if not db_path.exists():
-                return {"deleted": deleted, "not_found": list(session_ids), "failed": failed}
-
+        with self._profile_env_lock():
+            original = _apply_profile_env(profile)
             try:
-                from contextlib import ExitStack
-                from persistence_assembly import open_persistence, profile_scope
-                from session_retention import after_sessions_removed
-                from gateway.session_ingress_media import native_inputs_root
-                has_persistence_assembly = True
-            except ImportError:
-                has_persistence_assembly = False
+                home_dir = _profile_home(profile)
+                db_path = home_dir / "state.db"
+                if not db_path.exists():
+                    return {"deleted": deleted, "not_found": list(session_ids), "failed": failed}
 
-            if has_persistence_assembly:
-                sessions_dir = home_dir / "sessions"
-                media_root = str(native_inputs_root())
-                with ExitStack() as stack:
-                    persistence = stack.enter_context(
-                        open_persistence(profile_scope(home=home_dir), eager=True)
-                    )
-                    for sid in session_ids:
-                        try:
-                            resolved = persistence.sessions.resolve_id(sid)
-                            if not resolved:
-                                not_found.append(sid)
-                                continue
-                            removed = persistence.sessions.delete(
-                                resolved,
-                                refuse_guarded=True,
-                                media_root=media_root,
-                            )
-                            after_sessions_removed(
-                                persistence,
-                                persistence.scope.profile_dir,
-                                removed,
-                                reason="delete",
-                                primary=resolved,
-                                sessions_dir=sessions_dir,
-                            )
-                            if removed:
-                                deleted.append(sid)
-                            else:
-                                not_found.append(sid)
-                        except Exception as exc:
-                            failed.append({"id": sid, "error": str(exc)})
-            else:
-                from hermes_state import SessionDB
-                db = SessionDB(db_path=db_path)
                 try:
-                    for sid in session_ids:
-                        try:
-                            ok = db.delete_session(sid)
-                            if ok:
-                                deleted.append(sid)
-                            else:
-                                not_found.append(sid)
-                        except Exception as exc:
-                            failed.append({"id": sid, "error": str(exc)})
-                finally:
-                    close = getattr(db, "close", None)
-                    if callable(close):
-                        close()
-        finally:
-            _restore_profile_env(original)
+                    from contextlib import ExitStack
+                    from persistence_assembly import open_persistence, profile_scope
+                    from session_retention import after_sessions_removed
+                    from gateway.session_ingress_media import native_inputs_root
+                    has_persistence_assembly = True
+                except ImportError:
+                    has_persistence_assembly = False
+
+                if has_persistence_assembly:
+                    sessions_dir = home_dir / "sessions"
+                    media_root = str(native_inputs_root())
+                    with ExitStack() as stack:
+                        persistence = stack.enter_context(
+                            open_persistence(profile_scope(home=home_dir), eager=True)
+                        )
+                        for sid in session_ids:
+                            try:
+                                resolved = persistence.sessions.resolve_id(sid)
+                                if not resolved:
+                                    not_found.append(sid)
+                                    continue
+                                removed = persistence.sessions.delete(
+                                    resolved,
+                                    refuse_guarded=True,
+                                    media_root=media_root,
+                                )
+                                after_sessions_removed(
+                                    persistence,
+                                    persistence.scope.profile_dir,
+                                    removed,
+                                    reason="delete",
+                                    primary=resolved,
+                                    sessions_dir=sessions_dir,
+                                )
+                                if removed:
+                                    deleted.append(sid)
+                                else:
+                                    not_found.append(sid)
+                            except Exception as exc:
+                                failed.append({"id": sid, "error": str(exc)})
+                else:
+                    from hermes_state import SessionDB
+                    db = SessionDB(db_path=db_path)
+                    try:
+                        for sid in session_ids:
+                            try:
+                                ok = db.delete_session(sid)
+                                if ok:
+                                    deleted.append(sid)
+                                else:
+                                    not_found.append(sid)
+                            except Exception as exc:
+                                failed.append({"id": sid, "error": str(exc)})
+                    finally:
+                        close = getattr(db, "close", None)
+                        if callable(close):
+                            close()
+            finally:
+                _restore_profile_env(original)
 
         return {"deleted": deleted, "not_found": not_found, "failed": failed}
 
@@ -936,6 +944,28 @@ class BridgeServer:
                 continue
             self.pool.destroy(sid)
 
+    def _handle_connection(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(None)
+            try:
+                req = self._read_request(conn)
+                data = self.handle(req)
+                resp = {"ok": True, **_jsonable(data)}
+            except Exception as exc:
+                resp = {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_type": exc.__class__.__name__,
+                }
+            self._write_response(conn, resp)
+        except Exception as exc:
+            print(f"[hermes-bridge] connection error: {exc}", file=sys.stderr, flush=True)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def serve_forever(self) -> None:
         server = self._make_server_socket()
         restore_signals = _install_stop_signal_handlers(self._stop)
@@ -944,13 +974,16 @@ class BridgeServer:
             self._stop,
             f"worker:{_worker_profile() or 'default'}",
         )
+        executor = ThreadPoolExecutor(
+            max_workers=self.MAX_REQUEST_WORKERS,
+            thread_name_prefix="hermes-bridge-worker-req",
+        )
         try:
-            server.listen(16)
+            server.listen(128)
             server.settimeout(0.2)
             print(json.dumps({"event": "ready", "endpoint": self.endpoint}), flush=True)
 
             while not self._stop.is_set():
-                conn: socket.socket | None = None
                 try:
                     try:
                         conn, _addr = server.accept()
@@ -958,29 +991,22 @@ class BridgeServer:
                         self._gc_idle_sessions()
                         continue
                     try:
-                        req = self._read_request(conn)
-                        data = self.handle(req)
-                        resp = {"ok": True, **_jsonable(data)}
-                    except Exception as exc:
-                        resp = {
-                            "ok": False,
-                            "error": str(exc),
-                            "error_type": exc.__class__.__name__,
-                        }
-                    self._write_response(conn, resp)
-                except KeyboardInterrupt:
-                    break
-                except Exception as exc:
-                    print(f"[hermes-bridge] server loop error: {exc}", file=sys.stderr, flush=True)
-                finally:
-                    if conn is not None:
+                        conn.settimeout(None)
+                        executor.submit(self._handle_connection, conn)
+                    except Exception:
                         try:
                             conn.close()
                         except OSError:
                             pass
+                        raise
+                except KeyboardInterrupt:
+                    break
+                except Exception as exc:
+                    print(f"[hermes-bridge] server loop error: {exc}", file=sys.stderr, flush=True)
         finally:
             restore_signals()
             server.close()
+            executor.shutdown(wait=False, cancel_futures=True)
             if self.endpoint.startswith("ipc://"):
                 try:
                     Path(self.endpoint.removeprefix("ipc://")).unlink(missing_ok=True)

@@ -230,4 +230,139 @@ print(json.dumps({"res": res, "closed": len(closed)}))
     })
     expect(parsed.closed).toBe(1)
   })
+
+  it('retries EAGAIN on AF_UNIX connect and raises TimeoutError on deadline expiry', () => {
+    const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import errno
+import json
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+bridge_dir = Path("packages/server/src/modules/hermes/services/bridge/python").resolve()
+sys.path.insert(0, str(bridge_dir))
+import bridge_transport
+
+# 1. Retry succeeds when EAGAIN clears before deadline
+attempts = {"n": 0}
+real_socket = socket.socket
+
+class FlakySocket:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+        self.timeouts = []
+    def settimeout(self, t):
+        self.timeouts.append(t)
+    def connect(self, addr):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+    def close(self):
+        self.closed = True
+
+with mock.patch.object(bridge_transport.socket, "socket", FlakySocket):
+    sock = bridge_transport._connect_bridge_socket("ipc:///tmp/fake.sock", 0.5)
+    retry_ok = attempts["n"] == 3 and sock.timeouts[-1] == 0.5
+
+# 2. Raises TimeoutError (not raw Errno 11) when deadline expires
+class AlwaysBusySocket:
+    def __init__(self, *args, **kwargs):
+        self.closed = 0
+    def settimeout(self, t):
+        pass
+    def connect(self, addr):
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+    def close(self):
+        self.closed += 1
+
+timed_out_type = None
+with mock.patch.object(bridge_transport.socket, "socket", AlwaysBusySocket):
+    try:
+        bridge_transport._connect_bridge_socket("ipc:///tmp/fake.sock", 0.05)
+    except Exception as exc:
+        timed_out_type = exc.__class__.__name__
+
+print(json.dumps({"retry_ok": retry_ok, "timed_out_type": timed_out_type}))
+`], { encoding: 'utf-8' })
+
+    const parsed = JSON.parse(output.trim())
+    expect(parsed.retry_ok).toBe(true)
+    expect(parsed.timed_out_type).toBe('TimeoutError')
+  })
+
+  it('handles concurrent ping while another BridgeServer request is blocked', () => {
+    const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', String.raw`
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+bridge_dir = Path("packages/server/src/modules/hermes/services/bridge/python").resolve()
+sys.path.insert(0, str(bridge_dir))
+
+import bridge_server
+import bridge_transport
+
+tmp_dir = Path(tempfile.mkdtemp(prefix="hermes-bridge-conc-"))
+endpoint = f"ipc://{tmp_dir / 'w.sock'}"
+server = bridge_server.BridgeServer(endpoint)
+
+entered_slow = threading.Event()
+release_slow = threading.Event()
+
+original_handle = server.handle
+def wrapped_handle(req):
+    if req.get("action") == "slow_probe":
+        entered_slow.set()
+        release_slow.wait(timeout=3.0)
+        return {"slow": True}
+    return original_handle(req)
+server.handle = wrapped_handle
+
+t = threading.Thread(target=server.serve_forever, daemon=True)
+t.start()
+
+# Wait for socket bind
+sock_path = Path(endpoint.removeprefix("ipc://"))
+for _ in range(50):
+    if sock_path.exists():
+        break
+    time.sleep(0.02)
+
+slow_result = {}
+def run_slow():
+    slow_result["resp"] = bridge_transport._send_bridge_request(endpoint, {"action": "slow_probe"}, 3.0)
+
+slow_thread = threading.Thread(target=run_slow)
+slow_thread.start()
+assert entered_slow.wait(timeout=2.0), "slow request did not enter"
+
+t0 = time.monotonic()
+ping_resp = bridge_transport._send_bridge_request(endpoint, {"action": "ping"}, 1.0)
+ping_ms = (time.monotonic() - t0) * 1000.0
+
+release_slow.set()
+slow_thread.join(timeout=2.0)
+server._stop.set()
+t.join(timeout=2.0)
+
+print(json.dumps({
+    "pong": ping_resp.get("pong"),
+    "ping_ms": round(ping_ms, 1),
+    "slow_ok": slow_result.get("resp", {}).get("slow"),
+}))
+`], { encoding: 'utf-8' })
+
+    const lastLine = output.trim().split('\n').pop() || ''
+    const parsed = JSON.parse(lastLine)
+    expect(parsed.pong).toBe(true)
+    expect(parsed.slow_ok).toBe(true)
+    expect(parsed.ping_ms).toBeLessThan(500)
+  })
 })
