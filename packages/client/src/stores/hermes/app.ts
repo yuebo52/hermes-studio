@@ -1,13 +1,11 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import {
-  checkHealth,
   fetchAvailableModels,
   addCustomModel as persistCustomModel,
   removeCustomModel as deletePersistedCustomModel,
   updateDefaultModel,
   updateModelVisibility,
-  triggerUpdate,
   updateModelAlias,
   type AvailableModelGroup,
   type AvailableModelsResponse,
@@ -15,6 +13,7 @@ import {
   type ModelVisibility,
   type ModelVisibilityRule,
 } from '@/api/hermes/system'
+import { checkHealth, triggerUpdate } from '@/api/studio/system'
 import { hasApiKey } from '@/api/client'
 
 const WEB_UI_VERSION = __APP_VERSION__
@@ -77,8 +76,8 @@ export const useAppStore = defineStore('app', () => {
       connected.value = res.status === 'ok'
       if (res.webui_version) serverVersion.value = res.webui_version
       clientOutdated.value = !!res.webui_version && res.webui_version !== WEB_UI_VERSION
-      if (res.webui_latest) latestVersion.value = res.webui_latest
-      updateAvailable.value = !!res.webui_update_available
+      latestVersion.value = ''
+      updateAvailable.value = false
       if (res.node_version) nodeVersion.value = res.node_version
       isDocker.value = !!res.is_docker
     } catch {

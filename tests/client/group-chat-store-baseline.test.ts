@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import type { ChatMessage, MemberInfo, RoomAgent, RoomInfo } from '@/api/hermes/group-chat'
+import type { ChatMessage, MemberInfo, RoomAgent, RoomInfo } from '@/api/studio/group-chat'
 
 const groupChatApiMock = vi.hoisted(() => {
   const handlers = new Map<string, Function[]>()
@@ -82,10 +82,10 @@ const settingsStoreMock = vi.hoisted(() => ({
   },
 }))
 
-vi.mock('@/api/hermes/group-chat', () => groupChatApiMock)
+vi.mock('@/api/studio/group-chat', () => groupChatApiMock)
 vi.mock('@/api/client', () => clientApiMock)
-vi.mock('@/api/auth', () => authApiMock)
-vi.mock('@/api/hermes/download', () => ({ getDownloadUrl: vi.fn((path: string) => `/download?path=${path}`) }))
+vi.mock('@/api/studio/auth', () => authApiMock)
+vi.mock('@/api/studio/download', () => ({ getDownloadUrl: vi.fn((path: string) => `/download?path=${path}`) }))
 vi.mock('@/utils/completion-sound', () => ({
   primeCompletionSound: completionSoundMock.primeCompletionSound,
 }))
@@ -177,6 +177,7 @@ describe('group chat store baseline lifecycle', () => {
     groupChatApiMock.socket.emit.mockImplementation((event: string, data?: any, ack?: Function) => {
       if (event === 'join' && ack) ack({ members: [], agents: [], typingUsers: [], contextStatuses: [] })
       if (event === 'load_pending_approvals' && ack) ack({ pendingApprovals: [] })
+      if (event === 'load_room_agent_activities' && ack) ack({ activities: [] })
       if (event === 'message' && ack) ack({ id: data?.id })
       return groupChatApiMock.socket
     })
@@ -198,6 +199,223 @@ describe('group chat store baseline lifecycle', () => {
     expect(groupChatApiMock.socket.on).toHaveBeenCalledWith('approval.requested', expect.any(Function))
     expect(groupChatApiMock.socket.on).toHaveBeenCalledWith('room_cleared', expect.any(Function))
     expect(groupChatApiMock.socket.on).toHaveBeenCalledWith('room_summary_updated', expect.any(Function))
+    expect(groupChatApiMock.socket.on).toHaveBeenCalledWith('execution_queue_updated', expect.any(Function))
+    expect(groupChatApiMock.socket.on).toHaveBeenCalledWith('message_retracted', expect.any(Function))
+    expect(groupChatApiMock.socket.on).toHaveBeenCalledWith('room_agent_activity', expect.any(Function))
+    expect(groupChatApiMock.socket.emit).toHaveBeenCalledWith(
+      'load_room_agent_activities',
+      {},
+      expect.any(Function),
+    )
+  })
+
+  it('tracks exact active runs across rooms and settles only the matching run', async () => {
+    groupChatApiMock.socket.emit.mockImplementation((event: string, data?: any, ack?: Function) => {
+      if (event === 'load_pending_approvals' && ack) ack({ pendingApprovals: [] })
+      if (event === 'load_room_agent_activities' && ack) {
+        ack({
+          activities: [{
+            roomId: 'room-2',
+            agentId: 'agent-row-2',
+            runId: 'run-2',
+            agentName: 'Worker',
+            agent: 'codex',
+            avatar: '',
+            status: 'replying',
+          }],
+        })
+      }
+      return groupChatApiMock.socket
+    })
+    const store = await loadStore()
+
+    await store.connect()
+    expect(store.activeAgentRuns.size).toBe(1)
+
+    emitSocket('room_agent_activity', {
+      roomId: 'room-1',
+      agentId: 'agent-row-1',
+      runId: 'run-old',
+      agentName: 'Worker',
+      agent: 'codex',
+      avatar: '',
+      status: 'replying',
+    })
+    emitSocket('room_agent_activity', {
+      roomId: 'room-1',
+      agentId: 'agent-row-1',
+      runId: 'run-new',
+      agentName: 'Worker',
+      agent: 'codex',
+      avatar: '',
+      status: 'compressing',
+    })
+    emitSocket('room_agent_activity', {
+      roomId: 'room-1',
+      agentId: 'agent-row-1',
+      runId: 'run-old',
+      agentName: 'Worker',
+      agent: 'codex',
+      avatar: '',
+      status: 'ready',
+    })
+
+    expect([...store.activeAgentRuns.values()]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ roomId: 'room-2', runId: 'run-2' }),
+      expect.objectContaining({ roomId: 'room-1', runId: 'run-new', status: 'compressing' }),
+    ]))
+    expect([...store.activeAgentRuns.values()]).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ runId: 'run-old' }),
+    ]))
+    expect(store.activeAgentRunsForRoom('room-1')).toHaveLength(1)
+    expect(store.activeAgentIdsForRoom('room-1')).toEqual(['agent-row-1'])
+    expect(store.isAgentRunActive('room-1', 'agent-row-1', 'run-new')).toBe(true)
+    expect(store.isAgentRunActive('room-1', 'agent-row-1', 'run-old')).toBe(false)
+  })
+
+  it('replaces active-run state from reconnect snapshots and clears it while disconnected', async () => {
+    const store = await loadStore()
+    await store.connect()
+    emitSocket('room_agent_activity', {
+      roomId: 'room-1',
+      agentId: 'agent-row-1',
+      runId: 'run-1',
+      agentName: 'Worker',
+      agent: 'codex',
+      avatar: '',
+      status: 'replying',
+    })
+    expect(store.activeAgentRuns.size).toBe(1)
+
+    emitSocket('disconnect', 'transport close')
+    expect(store.activeAgentRuns.size).toBe(0)
+
+    groupChatApiMock.socket.emit.mockImplementation((event: string, _data?: any, ack?: Function) => {
+      if (event === 'load_pending_approvals' && ack) ack({ pendingApprovals: [] })
+      if (event === 'load_room_agent_activities' && ack) {
+        ack({
+          activities: [{
+            roomId: 'room-3',
+            agentId: 'agent-row-3',
+            runId: 'run-3',
+            agentName: 'Other',
+            agent: 'claude',
+            avatar: '',
+            status: 'replying',
+          }],
+        })
+      }
+      return groupChatApiMock.socket
+    })
+    emitSocket('connect', undefined)
+    await vi.waitFor(() => expect(store.activeAgentRuns.size).toBe(1))
+    expect(store.activeAgentRunsForRoom('room-3')[0]?.runId).toBe('run-3')
+  })
+
+  it('restores authoritative queued work and removes a retracted message from local history', async () => {
+    localStorage.setItem('gc_execution_queue_capability:room-1', 'c'.repeat(64))
+    const queued = {
+      id: 'queue-1',
+      roomId: 'room-1',
+      messageId: 'msg-queued',
+      targetAgentId: 'agent-1',
+      targetAgentName: 'Agent',
+      requesterMemberId: 'user-1',
+      textSummary: '@Agent do this',
+      sequence: 2,
+      position: 1,
+      status: 'queued',
+      createdAt: 2,
+    }
+    groupChatApiMock.setJoinAck({
+      roomId: 'room-1',
+      members: [member],
+      agents: [agent],
+      messages: [{ id: 'msg-queued', roomId: 'room-1', role: 'user', content: '@Agent do this', timestamp: 2 }],
+      executionQueue: [queued],
+      typingUsers: [],
+      contextStatuses: [],
+    })
+    groupChatApiMock.getRoomDetail.mockResolvedValue({
+      room,
+      messages: [{ id: 'msg-queued', roomId: 'room-1', role: 'user', content: '@Agent do this', timestamp: 2 }],
+      agents: [agent],
+      members: [member],
+      total: 0,
+      hasMore: false,
+    })
+    groupChatApiMock.socket.emit.mockImplementation((event: string, data?: any, ack?: Function) => {
+      if (event === 'join' && ack) ack(groupChatApiMock.setJoinAck && {
+        roomId: 'room-1',
+        members: [member],
+        agents: [agent],
+        messages: [{ id: 'msg-queued', roomId: 'room-1', role: 'user', content: '@Agent do this', timestamp: 2 }],
+        executionQueue: [queued],
+        typingUsers: [],
+        contextStatuses: [],
+      })
+      if (event === 'cancel_execution_queue_item' && ack) ack({ ok: true, status: 'retracted', messageId: 'msg-queued' })
+      return groupChatApiMock.socket
+    })
+    const store = await loadStore()
+    await store.connect()
+    store.currentRoomId = 'room-1'
+    await (store as any).joinRoom('room-1')
+
+    expect(store.executionQueue).toEqual([queued])
+    expect(store.messages).toEqual([expect.objectContaining({ id: 'msg-queued' })])
+    emitSocket('message_retracted', {
+      roomId: 'room-1',
+      messageId: 'msg-queued',
+      messageCount: 0,
+      totalTokens: 0,
+      lastActiveAt: 1,
+    })
+    expect(store.messages).toEqual([])
+    expect(store.executionQueue).toEqual([])
+
+    await store.cancelExecutionQueueItem('queue-1')
+    expect(groupChatApiMock.socket.emit).toHaveBeenCalledWith(
+      'cancel_execution_queue_item',
+      {
+        roomId: 'room-1',
+        queueId: 'queue-1',
+        executionQueueCapability: 'c'.repeat(64),
+      },
+      expect.any(Function),
+    )
+  })
+
+  it('invalidates cached handoff stops when another client changes the Room policy', async () => {
+    const store = await loadStore()
+    await store.connect()
+    store.rooms = [{ ...room, agentHandoffEnabled: 1, agentHandoffMaxDepth: 4, agentHandoffUnlimited: 0 }]
+    store.currentRoomId = 'room-1'
+    store.handoffChains.set('chain-1', {
+      chainId: 'chain-1', roomId: 'room-1', sourceMessageId: 'msg-1',
+      currentDepth: 4, maxDepth: 4, unlimited: false, targetAgentId: 'agent-1',
+      status: 'stopped', stopReason: 'max_depth', continueUsed: false,
+      createdAt: 1, updatedAt: 1, lastError: null,
+    } as any)
+
+    emitSocket('room_updated', { roomId: 'room-1', agentHandoffMaxDepth: 6 })
+
+    expect(store.rooms[0].agentHandoffMaxDepth).toBe(6)
+    expect(store.handoffChains.size).toBe(0)
+  })
+
+  it('keeps cached handoff stops for unrelated Room metadata updates', async () => {
+    const store = await loadStore()
+    await store.connect()
+    store.rooms = [{ ...room }]
+    store.currentRoomId = 'room-1'
+    store.handoffChains.set('chain-1', {
+      chainId: 'chain-1', roomId: 'room-1', sourceMessageId: 'msg-1',
+    } as any)
+
+    emitSocket('room_updated', { roomId: 'room-1', totalTokens: 9 })
+
+    expect(store.handoffChains.has('chain-1')).toBe(true)
   })
 
   it('restores directed approvals when the Agent owner comes online without joining the room', async () => {
@@ -546,6 +764,7 @@ describe('group chat store baseline lifecycle', () => {
     const updatedAgent = { ...agent, name: 'Realtime Agent' }
 
     await store.connect()
+    store.rooms = [{ ...room, agents: [] }]
     store.currentRoomId = 'room-1'
     store.agents = [agent]
 
@@ -554,9 +773,13 @@ describe('group chat store baseline lifecycle', () => {
 
     emitSocket('agents_updated', { roomId: 'room-1', agents: [updatedAgent] })
     expect(store.agents).toEqual([updatedAgent])
+    expect(store.roomAgentsForRoom('room-1')).toEqual([
+      expect.objectContaining({ id: agent.id, name: 'Realtime Agent' }),
+    ])
 
     emitSocket('agents_updated', { roomId: 'room-1', agents: [] })
     expect(store.agents).toEqual([])
+    expect(store.roomAgentsForRoom('room-1')).toEqual([])
   })
 
   it('snapshots Agent display metadata before a realtime removal changes historical messages', async () => {
@@ -689,6 +912,7 @@ describe('group chat store baseline lifecycle', () => {
     expect(groupChatApiMock.socket.emit).toHaveBeenCalledWith('message', expect.objectContaining({
       roomId: 'room-1',
       content: 'hello room',
+      executionQueueCapability: expect.stringMatching(/^[a-f0-9]{64}$/),
     }), expect.any(Function))
     expect(store.error).toBeNull()
   })
@@ -885,6 +1109,47 @@ describe('group chat store baseline lifecycle', () => {
     expect(store.pendingApprovals.size).toBe(0)
   })
 
+  it('keeps the cleared room Agent avatars after switching away and back', async () => {
+    const store = await loadStore()
+    const roster = [1, 2, 3].map(index => ({ ...agent, id: `agent-${index}`, name: `Worker ${index}`, avatar: JSON.stringify({ type: 'generated', seed: `worker-${index}` }) }))
+    groupChatApiMock.getRoomDetail.mockImplementation(async (id: string) => ({
+      room: { ...room, id }, messages: [], agents: id === room.id ? roster : [], members: [], total: 0, hasMore: false,
+    }))
+    groupChatApiMock.socket.emit.mockImplementation((event: string, data?: any, ack?: Function) => {
+      if (event === 'join') ack?.({ roomId: data.roomId, agents: data.roomId === room.id ? roster : [] })
+      return groupChatApiMock.socket
+    })
+    await store.connect()
+    await store.joinRoom(room.id)
+    const avatars = store.roomAgentsForRoom(room.id)
+    expect(avatars).toHaveLength(3)
+    await store.clearCurrentRoomContext()
+    expect(store.roomAgentsForRoom(room.id)).toEqual(avatars)
+    await store.joinRoom('room-2')
+    expect(store.roomAgentsForRoom(room.id)).toEqual(avatars)
+    await store.joinRoom(room.id)
+    expect(store.roomAgentsForRoom(room.id)).toEqual(avatars)
+    await store.joinRoom('room-2')
+    expect(store.roomAgentsForRoom(room.id)).toEqual(avatars)
+  })
+
+  it('applies a delayed clear response only to the room that was cleared', async () => {
+    const store = await loadStore()
+    store.rooms = [{ ...room, agents: [] }, { ...room, id: 'room-2', totalTokens: 20 }]
+    store.currentRoomId = room.id
+    let finish!: (value: any) => void
+    groupChatApiMock.clearRoomContext.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const clearing = store.clearCurrentRoomContext()
+    store.currentRoomId = 'room-2'
+    store.messages = [userMessage({ roomId: 'room-2', content: 'Keep this' })]
+    finish({ success: true, room: { ...room, totalTokens: 0 } })
+    await clearing
+    expect(store.messages[0]?.content).toBe('Keep this')
+    expect(store.rooms.map(item => item.id)).toEqual(['room-1', 'room-2'])
+    expect(store.rooms.find(item => item.id === room.id)?.totalTokens).toBe(0)
+    expect(store.rooms.find(item => item.id === 'room-2')?.totalTokens).toBe(20)
+  })
+
   it('tracks live rolling-summary status by room', async () => {
     const store = await loadStore()
     await store.connect()
@@ -981,6 +1246,53 @@ describe('group chat store baseline lifecycle', () => {
     expect(store.pendingClarifies.size).toBe(0)
   })
 
+  it('does not use the browser clock to expire old group interactions', async () => {
+    const store = await loadStore()
+    const expired = vi.fn()
+    window.addEventListener('hermes:pending-interaction-expired', expired)
+    await store.connect()
+    emitSocket('approval.requested', {
+      roomId: 'room-1', agentName: 'Agent', approval_id: 'approval-1', choices: ['once', 'deny'], timeout_ms: 1,
+    })
+    emitSocket('clarify.requested', {
+      roomId: 'room-1', agentName: 'Agent', clarify_id: 'clarify-1', question: 'Continue?', timeout_ms: 1,
+    })
+    for (const pending of store.pendingApprovals.values()) pending.requestedAt = Date.now() - 10
+    for (const pending of store.pendingClarifies.values()) pending.requestedAt = Date.now() - 10
+    groupChatApiMock.socket.emit.mockImplementation((event: string, _data: any, ack?: Function) => {
+      if (event === 'approval.respond' || event === 'clarify.respond') ack?.({ ok: true, resolved: true })
+      return groupChatApiMock.socket
+    })
+
+    expect(await store.respondApprovalFor('room-1', 'approval-1', 'once')).toBe('submitted')
+    expect(await store.respondClarifyFor('room-1', 'clarify-1', 'Continue')).toBe('submitted')
+
+    expect(store.pendingApprovals.size).toBe(0)
+    expect(store.pendingClarifies.size).toBe(0)
+    expect(expired).not.toHaveBeenCalled()
+    expect(groupChatApiMock.socket.emit.mock.calls.filter(call => call[0] === 'approval.respond' || call[0] === 'clarify.respond')).toHaveLength(2)
+    window.removeEventListener('hermes:pending-interaction-expired', expired)
+  })
+
+  it('reports a server-confirmed stale group approval and removes it', async () => {
+    const store = await loadStore()
+    const expired = vi.fn()
+    window.addEventListener('hermes:pending-interaction-expired', expired)
+    await store.connect()
+    emitSocket('approval.requested', {
+      roomId: 'room-1', agentName: 'Agent', approval_id: 'approval-stale', choices: ['once', 'deny'], timeout_ms: 300_000,
+    })
+    groupChatApiMock.socket.emit.mockImplementationOnce((event: string, _data: any, ack?: Function) => {
+      if (event === 'approval.respond') ack?.({ ok: true, resolved: true, stale: true })
+      return groupChatApiMock.socket
+    })
+
+    expect(await store.respondApprovalFor('room-1', 'approval-stale', 'once')).toBe('expired')
+    expect(store.pendingApprovals.size).toBe(0)
+    expect(expired).toHaveBeenCalledOnce()
+    window.removeEventListener('hermes:pending-interaction-expired', expired)
+  })
+
   it('responds to a clarification from an inactive room without switching rooms', async () => {
     const store = await loadStore()
     await store.connect()
@@ -1003,6 +1315,77 @@ describe('group chat store baseline lifecycle', () => {
     expect(store.pendingClarifies.size).toBe(0)
   })
 
+  it('normalizes batch clarifications and emits structured group answers', async () => {
+    const store = await loadStore()
+    await store.connect()
+    store.currentRoomId = 'room-b'
+    const questions = [
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choices_offered: ['Male', 'Female'],
+        multi_select: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choices_offered: null,
+        multi_select: false,
+      },
+    ]
+    emitSocket('clarify.requested', {
+      roomId: 'room-b',
+      agentName: 'Agent',
+      clarify_id: 'clarify-batch',
+      question: 'Gender? (+1)',
+      choices: null,
+      questions,
+      timeout_ms: 300_000,
+    })
+
+    const pending = store.pendingClarifies.get('room-b:clarify-batch')!
+    expect(pending).toMatchObject({
+      clarifyId: 'clarify-batch',
+      question: 'Gender?',
+      batch: true,
+    })
+    expect(pending.questions).toEqual([
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choicesOffered: ['Male', 'Female'],
+        multiSelect: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choicesOffered: null,
+        multiSelect: false,
+      },
+    ])
+    groupChatApiMock.socket.emit.mockImplementationOnce((event: string, _data: any, ack?: Function) => {
+      if (event === 'clarify.respond') ack?.({ ok: true, resolved: true })
+      return groupChatApiMock.socket
+    })
+
+    await store.respondClarifyFor('room-b', 'clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })
+
+    expect(groupChatApiMock.socket.emit).toHaveBeenCalledWith('clarify.respond', {
+      roomId: 'room-b',
+      clarify_id: 'clarify-batch',
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    }, expect.any(Function))
+    expect(store.pendingClarifies.size).toBe(0)
+  })
+
   it('restores pending room interactions when joining after a refresh', async () => {
     groupChatApiMock.socket.emit.mockImplementation((event: string, data: any, ack?: Function) => {
       if (event === 'join' && ack) ack({
@@ -1010,10 +1393,12 @@ describe('group chat store baseline lifecycle', () => {
         pendingApprovals: [{
           roomId: 'room-1', agentName: 'Agent', approval_id: 'approval-restored',
           command: 'touch file', description: 'needs approval', choices: ['once', 'deny'],
+          timeout_ms: 300000, remaining_timeout_ms: 45_000,
         }],
         pendingClarifies: [{
           roomId: 'room-1', agentName: 'Agent', clarify_id: 'clarify-restored',
           question: 'Which environment?', choices: null, timeout_ms: 300000,
+          remaining_timeout_ms: 20_000,
         }],
       })
       return groupChatApiMock.socket
@@ -1024,6 +1409,8 @@ describe('group chat store baseline lifecycle', () => {
 
     expect([...store.pendingApprovals.values()]).toContainEqual(expect.objectContaining({ approvalId: 'approval-restored' }))
     expect([...store.pendingClarifies.values()]).toContainEqual(expect.objectContaining({ clarifyId: 'clarify-restored' }))
+    expect(store.activePendingApproval!.countdownDeadline - performance.now()).toBeGreaterThan(44_000)
+    expect(store.activePendingClarify!.countdownDeadline - performance.now()).toBeGreaterThan(19_000)
   })
 
   it('keeps same-id approvals isolated across rooms', async () => {

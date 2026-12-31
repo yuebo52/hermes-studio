@@ -12,6 +12,7 @@ function readRootPackage() {
 type LoadHealthControllerOptions = {
   injectedVersion?: string
   isDocker?: boolean
+  disableUpdateCheck?: boolean
   bridgeReadiness?: any
   bridgeReadinessError?: Error
   managerError?: Error
@@ -35,6 +36,7 @@ const defaultBridgeReadiness = {
 
 async function loadHealthController(options: LoadHealthControllerOptions = {}) {
   vi.resetModules()
+  vi.stubEnv('HERMES_WEB_UI_DISABLE_UPDATE_CHECK', options.disableUpdateCheck ? 'true' : '')
 
   if (typeof options.injectedVersion === 'string') {
     ;(globalThis as any).__APP_VERSION__ = options.injectedVersion
@@ -43,7 +45,7 @@ async function loadHealthController(options: LoadHealthControllerOptions = {}) {
   }
 
   const getVersion = vi.fn().mockResolvedValue('Hermes Agent v0.11.0\n')
-  vi.doMock('../../packages/server/src/services/hermes/hermes-cli', () => ({
+  vi.doMock('../../packages/server/src/modules/hermes/services/runtime/cli', () => ({
     getVersion,
   }))
 
@@ -59,14 +61,14 @@ async function loadHealthController(options: LoadHealthControllerOptions = {}) {
     ? vi.fn(() => { throw options.managerError })
     : vi.fn(() => ({ checkReadiness, getRuntimeState }))
 
-  vi.doMock('../../packages/server/src/services/hermes/agent-bridge/manager', () => ({
+  vi.doMock('../../packages/server/src/modules/hermes/services/bridge/manager', () => ({
     getAgentBridgeManager,
   }))
-  vi.doMock('../../packages/server/src/services/runtime-environment', () => ({
+  vi.doMock('../../packages/server/src/modules/studio/public/runtime-environment', () => ({
     isDockerContainer: () => options.isDocker === true,
   }))
 
-  const health = await import('../../packages/server/src/controllers/health')
+  const health = await import('../../packages/server/src/bootstrap/health')
 
   return {
     ...health,
@@ -94,6 +96,8 @@ function createMockCtx() {
 describe('liveness controller', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
     vi.resetModules()
   })
 
@@ -112,6 +116,8 @@ describe('liveness controller', () => {
 describe('health controller version metadata', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
     vi.resetModules()
     ;(globalThis as any).__APP_VERSION__ = 'test'
   })
@@ -140,59 +146,29 @@ describe('health controller version metadata', () => {
     expect(ctx.body.webui_version).toBe('9.9.9-test')
   })
 
-  it('checks npm latest using the root package name', async () => {
-    vi.spyOn(console, 'log').mockImplementation(() => {})
-    const pkg = readRootPackage()
+  it('does not check npm latest or report updates', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: vi.fn().mockResolvedValue({ version: '99.99.99' }),
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    const { checkLatestVersion, healthCheck } = await loadHealthControllerWithoutInjectedVersion()
+    const { checkLatestVersion, startVersionCheck, healthCheck } = await loadHealthControllerWithoutInjectedVersion()
 
     await checkLatestVersion()
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      `https://registry.npmjs.org/${pkg.name}/latest`,
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    )
+    startVersionCheck()
 
     const ctx = createMockCtx()
     await healthCheck(ctx)
 
-    expect(ctx.body.webui_latest).toBe('99.99.99')
-    expect(ctx.body.webui_update_available).toBe(true)
-  })
-
-  it('does not report a registry version lower than the local build as an update', async () => {
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: vi.fn().mockResolvedValue({ version: '0.6.17' }),
-    }))
-
-    const { checkLatestVersion, healthCheck } = await loadHealthControllerWithInjectedVersion('0.6.18')
-
-    await checkLatestVersion()
-
-    const ctx = createMockCtx()
-    await healthCheck(ctx)
-
-    expect(ctx.body.webui_latest).toBe('0.6.17')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(ctx.body.webui_latest).toBe('')
     expect(ctx.body.webui_update_available).toBe(false)
     expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('Update available'))
   })
 
-  it('does not throw when latest-version lookup fails', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')))
-
-    const { checkLatestVersion } = await loadHealthControllerWithoutInjectedVersion()
-
-    await expect(checkLatestVersion()).resolves.toBeUndefined()
-  })
-
-  it('reports Docker while retaining version checks for upgrade guidance', async () => {
+  it('reports Docker without checking for updates', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: vi.fn().mockResolvedValue({ version: '0.6.29' }),
@@ -207,11 +183,11 @@ describe('health controller version metadata', () => {
     const ctx = createMockCtx()
     await healthCheck(ctx)
 
-    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(fetchMock).not.toHaveBeenCalled()
     expect(ctx.body).toEqual(expect.objectContaining({
       is_docker: true,
-      webui_latest: '0.6.29',
-      webui_update_available: true,
+      webui_latest: '',
+      webui_update_available: false,
     }))
   })
 

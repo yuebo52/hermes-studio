@@ -4,9 +4,9 @@ import {
   createTestGroupChatServer,
   emitAck,
 } from './group-chat-test-helpers'
-import { GROUP_CHAT_AGENT_SOCKET_SECRET, groupRuntimeSessionId } from '../../packages/server/src/services/hermes/group-chat/agent-clients'
-import { authenticateUserToken, isAuthEnabled } from '../../packages/server/src/middleware/user-auth'
-import type { GroupChatServer } from '../../packages/server/src/services/hermes/group-chat'
+import { GROUP_CHAT_AGENT_SOCKET_SECRET, groupRuntimeSessionId } from '../../packages/server/src/modules/studio/services/group-chat/agent-clients'
+import { authenticateUserToken, isAuthEnabled } from '../../packages/server/src/modules/studio/middleware/auth'
+import type { GroupChatServer } from '../../packages/server/src/modules/studio/sockets/group-chat'
 
 describe('group chat structured agent mentions', () => {
   let harness: Awaited<ReturnType<typeof createTestGroupChatServer>>
@@ -119,6 +119,37 @@ describe('group chat structured agent mentions', () => {
     expect(response).toEqual({ id: 'self-named-reply' })
     expect(harness.db.prepare('SELECT COUNT(*) AS count FROM gc_messages WHERE id = ?').get('self-named-reply')).toEqual({ count: 1 })
     expect(replyToMention).not.toHaveBeenCalled()
+  })
+
+  it('persists an agent reply that @-mentions itself and another agent, routing only the other agent', async () => {
+    const author = await connectGroupChatClient(port, 'agent-author', 'Author', {
+      source: 'agent',
+      agentSocketSecret: GROUP_CHAT_AGENT_SOCKET_SECRET,
+    })
+    harness.sockets.push(author)
+    await emitAck(author, 'join', { roomId: 'room-1', inviteCode: 'ROOM1' })
+    const replyToMention = vi.fn(async () => {})
+    ;(groupServer.agentClients as any).rooms.set('room-1', new Map([[
+      'agent-reviewer',
+      { id: 'agent-reviewer', agentId: 'agent-reviewer', name: 'Reviewer', replyToMention },
+    ]]))
+
+    groupServer.getStorage().registerTrustedAgentMessageMetadata('room-1', 'self-plus-other-reply', 1, 'trusted-chain')
+    const response = await emitAck<{ id?: string; error?: string }>(author, 'message', {
+      roomId: 'room-1',
+      id: 'self-plus-other-reply',
+      content: '@Author @Reviewer please review this.',
+      role: 'assistant',
+      agentSessionId: groupRuntimeSessionId('room-1', 'default', 'Author'),
+      mentions: [{ type: 'agent', participantId: 'agent-reviewer', displayName: 'Reviewer' }],
+    })
+
+    expect(response).toEqual({ id: 'self-plus-other-reply' })
+    expect(harness.db.prepare('SELECT COUNT(*) AS count FROM gc_messages WHERE id = ?').get('self-plus-other-reply')).toEqual({ count: 1 })
+    await vi.waitFor(() => expect(replyToMention).toHaveBeenCalledWith('room-1', expect.objectContaining({
+      messageId: 'self-plus-other-reply',
+      mentions: [{ type: 'agent', participantId: 'agent-reviewer' }],
+    }), expect.anything(), expect.any(Function)))
   })
 
   it('persists tool output containing mention-like text without authorizing or routing mentions', async () => {

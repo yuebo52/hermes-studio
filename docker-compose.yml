@@ -5,6 +5,9 @@ services:
       dockerfile: Dockerfile
     image: ${WEBUI_IMAGE:-hermes-web-ui-local:latest}
     container_name: ${WEBUI_CONTAINER_NAME:-hermes-webui}
+    # On Apple Silicon / ARM64 hosts, set WEBUI_PLATFORM=linux/arm64 if pulling a multi-arch image
+    # or leave unset to use the host's native architecture.
+    platform: ${WEBUI_PLATFORM:-}
     ports:
       - "${PORT:-6060}:${PORT:-6060}"
       - "${PREVIEW_FRONTEND_PORT:-8651}:8651"
@@ -12,15 +15,28 @@ services:
     volumes:
       - ${HERMES_DATA_DIR:-./hermes_data}:/home/agent/.hermes
       - ${HERMES_DATA_DIR:-./hermes_data}/hermes-web-ui:/home/agent/.hermes-web-ui
+      - ${HERMES_DATA_DIR:-./hermes_data}/lazy-packages:/opt/data/lazy-packages
     environment:
       - PORT=${PORT:-6060}
+      - TZ=${TZ:-Asia/Shanghai}
       - HERMES_HOME=/home/agent/.hermes
+      - HERMES_WRITE_SAFE_ROOT=/home/agent/.hermes:/opt/data
       - HERMES_BIN=/opt/hermes/.venv/bin/hermes
       - HERMES_WEB_UI_MANAGED_GATEWAY=1
       - HERMES_WEB_UI_AUTH_JWT_EXPIRES_IN=${HERMES_WEB_UI_AUTH_JWT_EXPIRES_IN:-30d}
       - HERMES_WEB_UI_XAI_CALLBACK_BIND_HOST=0.0.0.0
-      - PATH=/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      - HERMES_PATCH_SCRIPT=${HERMES_PATCH_SCRIPT:-}
+      - HERMES_LAN_ADVERTISE_URL=${HERMES_LAN_ADVERTISE_URL:-}
+      - HERMES_APP_ENTITLEMENT_REQUIRED=${HERMES_APP_ENTITLEMENT_REQUIRED:-true}
+      - HERMES_APP_ENTITLEMENT_PUBLIC_KEY=${HERMES_APP_ENTITLEMENT_PUBLIC_KEY:-}
+      - NPM_CONFIG_PREFIX=/home/agent/.hermes-web-ui/coding-agent/npm
+      - PATH=/home/agent/.hermes-web-ui/coding-agent/npm/bin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       - HERMES_ALLOW_ROOT_GATEWAY=1
+      - EXTERNAL_JWT_ENABLED=${EXTERNAL_JWT_ENABLED:-true}
+      - EXTERNAL_JWT_SECRET=${EXTERNAL_JWT_SECRET:-secret}
+      - EXTERNAL_JWT_USERNAME_CLAIM=${EXTERNAL_JWT_USERNAME_CLAIM:-username}
+      - EXTERNAL_JWT_ROLE_CLAIM=${EXTERNAL_JWT_ROLE_CLAIM:-role}
+      - EXTERNAL_JWT_DEFAULT_ROLE=super_admin
     restart: unless-stopped
     stdin_open: true
     tty: true

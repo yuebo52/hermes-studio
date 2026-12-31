@@ -27,7 +27,7 @@ const routeState = reactive({ name: 'hermes.chat' as string })
 const routerPush = vi.fn(async () => undefined)
 const created: any[] = []
 const clipboardMock = vi.hoisted(() => ({ copyToClipboard: vi.fn(async () => true) }))
-const uiMock = vi.hoisted(() => ({ messageError: vi.fn() }))
+const uiMock = vi.hoisted(() => ({ messageError: vi.fn(), messageWarning: vi.fn() }))
 const systemNotificationMock = vi.hoisted(() => ({ showSystemNotification: vi.fn(async () => true) }))
 const workflowMock = vi.hoisted(() => ({
   statusHandlers: [] as Array<(status: any) => void>,
@@ -44,8 +44,8 @@ vi.mock('@/utils/clipboard', () => clipboardMock)
 vi.mock('@/utils/completion-notification', () => systemNotificationMock)
 vi.mock('@/utils/completion-sound', () => ({ playCompletionSound: vi.fn(async () => true) }))
 vi.mock('vue-router', () => ({ useRoute: () => routeState, useRouter: () => ({ push: routerPush }) }))
-vi.mock('@/api/hermes/workflows', () => ({ approveWorkflowNode: workflowMock.approveWorkflowNode }))
-vi.mock('@/api/hermes/workflow-socket', () => ({
+vi.mock('@/api/studio/workflows', () => ({ approveWorkflowNode: workflowMock.approveWorkflowNode }))
+vi.mock('@/api/studio/workflow-socket', () => ({
   listWorkflowsSocket: workflowMock.listWorkflowsSocket,
   subscribeWorkflowStatuses: workflowMock.subscribeWorkflowStatuses,
   disconnectWorkflowSocket: vi.fn(),
@@ -58,7 +58,7 @@ vi.mock('naive-ui', async () => {
   return {
     NButton: button,
     NInput: input,
-    useMessage: () => ({ error: uiMock.messageError }),
+    useMessage: () => ({ error: uiMock.messageError, warning: uiMock.messageWarning }),
     useNotification: () => ({
       create: vi.fn((options: any) => {
         const entry = { options, destroy: vi.fn() }
@@ -502,6 +502,97 @@ describe('GlobalPendingActions', () => {
     const action = await render(created[0].options.action)
     await action.get('button').trigger('click')
     expect(chatState.respondToClarifyFor).toHaveBeenCalledWith('session-b', 'clarify-b', 'staging')
+  })
+
+  it('submits structured batch answers from the global notification without a duplicate footer action', async () => {
+    chatState.sessions = [{ id: 'session-b', title: 'B' }]
+    chatState.pendingClarifies = new Map([['session-b', {
+      sessionId: 'session-b',
+      clarifyId: 'clarify-batch',
+      question: 'Gender? (+1)',
+      choices: null,
+      questions: [
+        {
+          qid: 'q0',
+          question: 'Gender?',
+          choices: ['Male (Recommended)', 'Female'],
+          choicesOffered: ['Male', 'Female'],
+          multiSelect: false,
+        },
+        {
+          qid: 'q1',
+          question: 'Birthday?',
+          choices: null,
+          choicesOffered: null,
+          multiSelect: false,
+        },
+      ],
+      batch: true,
+      initialResponse: '',
+      responseMode: '',
+      timeoutMs: 300000,
+      requestedAt: Date.now(),
+      countdownDeadline: Date.now() + 300000,
+    }]])
+
+    mount(GlobalPendingActions)
+    await nextTick()
+
+    expect(created[0].options.action).toBeUndefined()
+    const content = await render(created[0].options.content)
+    expect(content.find('.pending-interaction-countdown').exists()).toBe(true)
+    expect(content.text()).toContain('Gender?')
+    expect(content.text()).toContain('Birthday?')
+    const choiceButtons = content.findAll('button').filter(button => button.text() === 'Male (Recommended)')
+    await choiceButtons[0].trigger('click')
+    await content.findAll('input')[1].setValue('1990-05-01')
+    const submitButton = content.findAll('button').find(button => button.text() === 'chat.clarifySubmit')!
+    await submitButton.trigger('click')
+
+    expect(chatState.respondToClarifyFor).toHaveBeenCalledWith('session-b', 'clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })
+  })
+
+  it('submits a cancelled structured batch response for a group room', async () => {
+    groupState.rooms = [{ id: 'room-b', name: 'Room B' }]
+    groupState.pendingClarifies = new Map([['room-b:clarify-batch', {
+      roomId: 'room-b',
+      agentName: 'Builder',
+      clarifyId: 'clarify-batch',
+      question: 'Continue?',
+      choices: ['Yes', 'No'],
+      questions: [
+        { qid: 'q0', question: 'Continue?', choices: ['Yes', 'No'], choicesOffered: ['Yes', 'No'], multiSelect: false },
+        { qid: 'q1', question: 'Anything else?', choices: null, choicesOffered: null, multiSelect: false },
+      ],
+      batch: true,
+      initialResponse: '',
+      responseMode: '',
+      timeoutMs: 300000,
+      requestedAt: Date.now(),
+      countdownDeadline: Date.now() + 300000,
+    }]])
+
+    mount(GlobalPendingActions)
+    await nextTick()
+
+    const content = await render(created[0].options.content)
+    await content.findAll('button').find(button => button.text() === 'Yes')!.trigger('click')
+    const cancelButton = content.findAll('button').find(button => button.text() === 'chat.clarifyDismiss')!
+    await cancelButton.trigger('click')
+
+    expect(groupState.respondClarifyFor).toHaveBeenCalledWith('room-b', 'clarify-batch', {
+      answers: { q0: 'Yes' },
+      outcome: 'cancelled',
+    })
+  })
+
+  it('warns when a timed-out interaction is closed after an attempted response', async () => {
+    mount(GlobalPendingActions)
+    window.dispatchEvent(new CustomEvent('hermes:pending-interaction-expired'))
+    expect(uiMock.messageWarning).toHaveBeenCalledWith('chat.interactionExpired')
   })
 
   it('opens and responds to a clarification from an inactive group room', async () => {

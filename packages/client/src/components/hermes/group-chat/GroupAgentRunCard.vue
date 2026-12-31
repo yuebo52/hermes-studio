@@ -3,9 +3,10 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ProfileAvatar from '@/components/hermes/profiles/ProfileAvatar.vue'
 import { formatChatTimestamp } from '@/utils/chat-timestamp'
-import type { ChatMessage, MemberInfo, RoomAgent } from '@/api/hermes/group-chat'
+import type { ChatMessage, MemberInfo, RoomAgent } from '@/api/studio/group-chat'
 import { groupMessageAgent, parseStoredAvatar } from '@/utils/group-agent-avatar'
 import GroupMessageItem from './GroupMessageItem.vue'
+import ToolRunSummary from '../chat/ToolRunSummary.vue'
 import GroupAgentMessageAvatar from './GroupAgentMessageAvatar.vue'
 import GroupAgentRobotIcon from './GroupAgentRobotIcon.vue'
 
@@ -15,8 +16,10 @@ const props = withDefaults(defineProps<{
     members?: MemberInfo[]
     currentUserId?: string
     allowSpeech?: boolean
+    active?: boolean
 }>(), {
     allowSpeech: true,
+    active: false,
 })
 
 const emit = defineEmits<{
@@ -27,13 +30,12 @@ const { t } = useI18n()
 const items = computed(() =>
     props.message.runItems?.length ? props.message.runItems : [props.message]
 )
-const currentRunToolItems = computed(() =>
-    props.message.isStreaming
-        ? items.value.filter(item => item.role === 'tool')
-        : []
+const runToolItems = computed(() =>
+    items.value.filter(item => item.role === 'tool').reverse()
 )
+const toolsActive = computed(() => !!props.message.isStreaming || runToolItems.value.some(item => item.toolStatus === 'running'))
 const transcriptItems = computed(() =>
-    currentRunToolItems.value.length > 0
+    runToolItems.value.length > 0
         ? items.value.filter(item => item.role !== 'tool')
         : items.value
 )
@@ -79,54 +81,65 @@ function handleToolListWheel(event: WheelEvent): void {
 
 <template>
     <div class="group-agent-run" :data-run-id="message.run_id || undefined">
-        <div class="run-avatar">
-            <GroupAgentMessageAvatar
-                v-if="agentInfo"
-                :agent="agentInfo"
-                :owner="agentOwnerInfo"
-                :mentionable="!!activeAgentInfo"
-                :size="36"
-                @mention="emit('mentionAgent', $event)"
-            />
-            <ProfileAvatar
-                v-else
-                :name="message.senderName || message.senderId || 'user'"
-                :avatar="senderAvatar"
-                :size="36"
-            />
-        </div>
         <div class="run-column">
             <div class="run-header">
+                <div
+                    class="run-avatar"
+                    :class="{ 'run-avatar-active': active }"
+                    :aria-busy="active"
+                >
+                    <GroupAgentMessageAvatar
+                        v-if="agentInfo"
+                        :agent="agentInfo"
+                        :owner="agentOwnerInfo"
+                        :mentionable="!!activeAgentInfo"
+                        :size="22"
+                        @mention="emit('mentionAgent', $event)"
+                    />
+                    <ProfileAvatar
+                        v-else
+                        :name="message.senderName || message.senderId || 'user'"
+                        :avatar="senderAvatar"
+                        :size="22"
+                    />
+                </div>
                 <span class="run-agent-name">{{ message.senderName }}</span>
                 <GroupAgentRobotIcon v-if="agentInfo" class="run-agent-icon" />
             </div>
             <div class="run-card" :class="{ streaming: message.isStreaming }">
-                <div
-                    v-if="currentRunToolItems.length"
-                    class="run-tool-list"
-                    tabindex="0"
-                    role="region"
-                    :aria-label="t('chat.showToolCalls')"
-                    :data-agent-id="stableAgentId"
-                    :data-run-id="message.run_id || undefined"
-                    @wheel="handleToolListWheel"
+                <ToolRunSummary
+                    v-if="runToolItems.length"
+                    class="run-tools"
+                    :run-id="message.run_id || message.id"
+                    :tools="runToolItems"
+                    :active="toolsActive"
                 >
                     <div
-                        v-for="item in currentRunToolItems"
-                        :key="item.id"
-                        class="run-tool-item"
-                        :data-message-id="item.id"
+                        class="run-tool-list"
+                        tabindex="0"
+                        role="region"
+                        :aria-label="t('chat.showToolCalls')"
+                        :data-agent-id="stableAgentId"
+                        :data-run-id="message.run_id || undefined"
+                        @wheel="handleToolListWheel"
                     >
-                        <GroupMessageItem
-                            :message="item"
-                            :agents="agents"
-                            :members="members"
-                            :current-user-id="currentUserId"
-                            :allow-speech="props.allowSpeech"
-                            embedded
-                        />
+                        <div
+                            v-for="item in runToolItems"
+                            :key="item.id"
+                            class="run-tool-item"
+                            :data-message-id="item.id"
+                        >
+                            <GroupMessageItem
+                                :message="item"
+                                :agents="agents"
+                                :members="members"
+                                :current-user-id="currentUserId"
+                                :allow-speech="props.allowSpeech"
+                                embedded
+                            />
+                        </div>
                     </div>
-                </div>
+                </ToolRunSummary>
                 <div v-if="transcriptItems.length" class="run-transcript">
                     <div
                         v-for="item in transcriptItems"
@@ -156,7 +169,6 @@ function handleToolListWheel(event: WheelEvent): void {
 .group-agent-run {
     display: flex;
     align-items: flex-start;
-    gap: 10px;
     min-width: 0;
     max-width: 100%;
     padding: 2px 0;
@@ -164,18 +176,89 @@ function handleToolListWheel(event: WheelEvent): void {
 }
 
 .run-avatar {
-    width: 36px;
-    height: 36px;
-    flex: 0 0 36px;
-    margin-top: 2px;
+    position: relative;
+    width: 22px;
+    height: 22px;
+    flex: 0 0 22px;
     overflow: visible;
-    border-radius: 8px;
+    border-radius: 50%;
+}
+
+.run-avatar-active::before {
+    position: absolute;
+    z-index: 0;
+    inset: -4px;
+    border-radius: 50%;
+    box-shadow:
+        0 0 0 2px #ff6b6b,
+        0 0 10px rgba(255, 107, 107, 0.4),
+        0 0 20px rgba(255, 107, 107, 0.2);
+    content: '';
+    animation: run-avatar-rainbow-glow 4s linear infinite;
+    pointer-events: none;
+}
+
+@keyframes run-avatar-rainbow-glow {
+    0% {
+        box-shadow:
+            0 0 0 2px #ff6b6b,
+            0 0 10px rgba(255, 107, 107, 0.4),
+            0 0 20px rgba(255, 107, 107, 0.2);
+    }
+
+    16.66% {
+        box-shadow:
+            0 0 0 2px #feca57,
+            0 0 10px rgba(254, 202, 87, 0.4),
+            0 0 20px rgba(254, 202, 87, 0.2);
+    }
+
+    33.33% {
+        box-shadow:
+            0 0 0 2px #48dbfb,
+            0 0 10px rgba(72, 219, 251, 0.4),
+            0 0 20px rgba(72, 219, 251, 0.2);
+    }
+
+    50% {
+        box-shadow:
+            0 0 0 2px #ff9ff3,
+            0 0 10px rgba(255, 159, 243, 0.4),
+            0 0 20px rgba(255, 159, 243, 0.2);
+    }
+
+    66.66% {
+        box-shadow:
+            0 0 0 2px #54a0ff,
+            0 0 10px rgba(84, 160, 255, 0.4),
+            0 0 20px rgba(84, 160, 255, 0.2);
+    }
+
+    83.33% {
+        box-shadow:
+            0 0 0 2px #5f27cd,
+            0 0 10px rgba(95, 39, 205, 0.4),
+            0 0 20px rgba(95, 39, 205, 0.2);
+    }
+
+    100% {
+        box-shadow:
+            0 0 0 2px #ff6b6b,
+            0 0 10px rgba(255, 107, 107, 0.4),
+            0 0 20px rgba(255, 107, 107, 0.2);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .run-avatar-active::before {
+        animation: none;
+    }
 }
 
 .run-column {
     display: flex;
     flex-direction: column;
-    min-width: min(260px, calc(100% - 46px));
+    min-width: min(260px, 85%);
     width: fit-content;
     max-width: min(85%, 920px);
 }
@@ -183,14 +266,22 @@ function handleToolListWheel(event: WheelEvent): void {
 .run-header {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding-bottom: 2px;
+    gap: 6px;
+    padding-bottom: 6px;
+    color: $text-secondary;
+    font-size: 12px;
+    line-height: 22px;
 }
 
 .run-agent-name {
-    color: $text-primary;
-    font-size: 13px;
-    font-weight: 600;
+    min-width: 0;
+    max-width: 240px;
+    overflow: hidden;
+    color: inherit;
+    font-size: inherit;
+    font-weight: 400;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .run-agent-icon {
@@ -215,12 +306,17 @@ function handleToolListWheel(event: WheelEvent): void {
     }
 }
 
+.run-tools {
+    box-sizing: border-box;
+    padding: 6px;
+}
+
 .run-tool-list {
     display: flex;
     flex-direction: column;
     width: 100%;
     min-width: 0;
-    max-height: 180px;
+    max-height: 360px;
     overflow-y: auto;
     scrollbar-width: thin;
 
@@ -241,7 +337,7 @@ function handleToolListWheel(event: WheelEvent): void {
     min-width: 0;
 }
 
-.run-tool-list + .run-transcript {
+.run-tools + .run-transcript {
     border-top: 1px solid rgba(var(--text-primary-rgb), 0.08);
 }
 
@@ -260,11 +356,11 @@ function handleToolListWheel(event: WheelEvent): void {
     backdrop-filter: blur(8px) saturate(110%);
 }
 
-@media (max-width: 768px) {
+@media (max-width: $breakpoint-mobile) {
     .run-column {
-        min-width: min(260px, calc(100% - 46px));
+        min-width: 0;
         width: fit-content;
-        max-width: calc(100% - 46px);
+        max-width: 100%;
     }
 }
 </style>

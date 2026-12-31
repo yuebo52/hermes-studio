@@ -8,20 +8,24 @@ describe('App connection authorization', () => {
     vi.stubEnv('AUTH_JWT_SECRET', 'app-auth-test-secret')
     const { DatabaseSync } = await import('node:sqlite')
     db = new DatabaseSync(':memory:')
-    vi.doMock('../../packages/server/src/db/index', () => ({
+    vi.doMock('../../packages/server/src/modules/studio/infrastructure/database/index', () => ({
       getDb: () => db,
       getStoragePath: () => ':memory:',
     }))
-    const { initAllHermesTables } = await import('../../packages/server/src/db/hermes/schemas')
+    vi.doMock('../../packages/server/src/modules/studio/public/profile-config', () => ({
+      listProfileNamesFromDisk: () => ['default'],
+    }))
+    const { initAllHermesTables } = await import('../../packages/server/src/modules/studio/infrastructure/database/schemas')
     initAllHermesTables()
   })
 
   afterEach(() => {
     db?.close()
     db = null
-    vi.doUnmock('../../packages/server/src/db/index')
-    vi.doUnmock('../../packages/server/src/services/lan-discovery')
-    vi.doUnmock('../../packages/server/src/services/system-info')
+    vi.doUnmock('../../packages/server/src/modules/studio/infrastructure/database/index')
+    vi.doUnmock('../../packages/server/src/modules/studio/services/network/lan-discovery')
+    vi.doUnmock('../../packages/server/src/modules/studio/public/system-info')
+    vi.doUnmock('../../packages/server/src/modules/studio/public/profile-config')
     vi.unstubAllEnvs()
     vi.resetModules()
   })
@@ -30,21 +34,41 @@ describe('App connection authorization', () => {
     return JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf-8'))
   }
 
+  it('allows only the connection owner or super-admin to change a boolean push preference', async () => {
+    const store = await import('../../packages/server/src/modules/studio/repositories/app-connections-store')
+    const ctrl = await import('../../packages/server/src/modules/studio/controllers/app-connections')
+    const connection = store.upsertAppConnection({ deviceCode: 'phone', deviceName: '', deviceBrand: '', deviceModel: '',
+      connectionType: 'lan', userId: 7, token: 'token', tokenExpiresAt: 9999999999 })
+    const call = async (user: any, enabled: unknown, id: unknown = connection.id) => {
+      const ctx = { state: { user }, params: { id: String(id) }, request: { body: { push_enabled: enabled } }, status: 200, body: null } as any
+      await ctrl.updateAppConnectionPushController(ctx); return ctx
+    }
+    expect((await call(undefined, false)).status).toBe(401)
+    expect((await call({ id: 8, role: 'admin' }, false)).status).toBe(403)
+    expect((await call({ id: 7, role: 'admin' }, 'false')).status).toBe(400)
+    expect((await call({ id: 7, role: 'admin' }, true, 'bad')).status).toBe(400)
+    expect(store.listAppConnections()[0].push_enabled).toBe(1)
+    expect((await call({ id: 7, role: 'admin' }, false)).body).toEqual({ success: true, push_enabled: false })
+    expect(store.listAppConnections()[0].push_enabled).toBe(0)
+    expect((await call({ id: 8, role: 'super_admin' }, true)).body.push_enabled).toBe(true)
+    expect((await call({ id: 7, role: 'admin' }, false, 999)).status).toBe(404)
+  })
+
   it('records the authorizing user and exchanges once for that user\'s 30-day device token', async () => {
-    const users = await import('../../packages/server/src/db/hermes/users-store')
+    const users = await import('../../packages/server/src/modules/studio/repositories/users-store')
     const admin = users.bootstrapDefaultSuperAdmin('admin', '123456')!
-    vi.doMock('../../packages/server/src/services/lan-discovery', async importOriginal => ({
-      ...await importOriginal<typeof import('../../packages/server/src/services/lan-discovery')>(),
-      getLanBackendUrl: () => 'http://192.168.1.20:8648',
+    vi.doMock('../../packages/server/src/modules/studio/services/network/lan-discovery', async importOriginal => ({
+      ...await importOriginal<typeof import('../../packages/server/src/modules/studio/services/network/lan-discovery')>(),
+      getLanBackendUrlForRequest: () => 'http://192.168.1.20:8648',
     }))
-    vi.doMock('../../packages/server/src/services/system-info', async importOriginal => ({
-      ...await importOriginal<typeof import('../../packages/server/src/services/system-info')>(),
+    vi.doMock('../../packages/server/src/modules/studio/public/system-info', async importOriginal => ({
+      ...await importOriginal<typeof import('../../packages/server/src/modules/studio/public/system-info')>(),
       getDeviceId: async () => 'hwui_local_machine_1234567890',
     }))
-    const appConnectionsController = await import('../../packages/server/src/controllers/app-connections')
-    const authController = await import('../../packages/server/src/controllers/auth')
-    const authMiddleware = await import('../../packages/server/src/middleware/user-auth')
-    const store = await import('../../packages/server/src/db/hermes/app-connections-store')
+    const appConnectionsController = await import('../../packages/server/src/modules/studio/controllers/app-connections')
+    const authController = await import('../../packages/server/src/modules/studio/controllers/auth')
+    const authMiddleware = await import('../../packages/server/src/modules/studio/middleware/auth')
+    const store = await import('../../packages/server/src/modules/studio/repositories/app-connections-store')
 
     const authorizationCtx = {
       state: { user: { id: admin.id, username: admin.username, role: admin.role } },
@@ -86,6 +110,7 @@ describe('App connection authorization', () => {
           device_name: 'Alice iPhone',
           device_brand: 'Apple',
           device_model: 'iPhone 17,1',
+          cloud_user_id: 7001,
         },
       },
       get: vi.fn((name: string) => name.toLowerCase() === 'x-hermes-app-connection' ? 'cloud' : ''),
@@ -115,11 +140,12 @@ describe('App connection authorization', () => {
         device_model: 'iPhone 17,1',
         connection_type: 'cloud',
         user_id: admin.id,
+        cloud_user_id: 7001,
       }),
     ])
 
     const protectedCtx = {
-      path: '/api/hermes/sessions',
+      path: '/api/studio/sessions',
       headers: { authorization: `Bearer ${loginCtx.body.token}` },
       query: {},
       state: {},
@@ -151,10 +177,10 @@ describe('App connection authorization', () => {
   })
 
   it('keeps one row per phone and connection type while refreshing repeated logins', async () => {
-    const users = await import('../../packages/server/src/db/hermes/users-store')
+    const users = await import('../../packages/server/src/modules/studio/repositories/users-store')
     const admin = users.bootstrapDefaultSuperAdmin('admin', '123456')!
-    const authController = await import('../../packages/server/src/controllers/auth')
-    const store = await import('../../packages/server/src/db/hermes/app-connections-store')
+    const authController = await import('../../packages/server/src/modules/studio/controllers/auth')
+    const store = await import('../../packages/server/src/modules/studio/repositories/app-connections-store')
 
     async function login(connectionType: 'lan' | 'cloud', deviceName: string) {
       const issued = store.createAppAuthorizationCode(admin.id)
@@ -166,6 +192,7 @@ describe('App connection authorization', () => {
             device_name: deviceName,
             device_brand: 'Apple',
             device_model: 'iPhone 17,1',
+            cloud_user_id: connectionType === 'cloud' ? 7001 : undefined,
           },
         },
         get: vi.fn((name: string) => name.toLowerCase() === 'x-hermes-app-connection' ? connectionType : ''),
@@ -187,7 +214,12 @@ describe('App connection authorization', () => {
     expect(connections).toHaveLength(2)
     expect(connections).toEqual(expect.arrayContaining([
       expect.objectContaining({ device_code: 'phone-001', device_name: 'Alice iPhone 16', connection_type: 'lan' }),
-      expect.objectContaining({ device_code: 'phone-001', device_name: 'Alice iPhone 16', connection_type: 'cloud' }),
+      expect.objectContaining({
+        device_code: 'phone-001',
+        device_name: 'Alice iPhone 16',
+        connection_type: 'cloud',
+        cloud_user_id: 7001,
+      }),
     ]))
     expect(store.isAppConnectionTokenActive('phone-001', 'lan', firstLanToken, admin.id)).toBe(false)
     expect(store.isAppConnectionTokenActive('phone-001', 'lan', latestLanToken, admin.id)).toBe(true)
@@ -195,7 +227,7 @@ describe('App connection authorization', () => {
   })
 
   it('lets an active non-super-admin user manually issue their own App token', async () => {
-    const users = await import('../../packages/server/src/db/hermes/users-store')
+    const users = await import('../../packages/server/src/modules/studio/repositories/users-store')
     const member = users.createUser({
       username: 'member',
       password: ' secret-with-spaces ',
@@ -203,9 +235,9 @@ describe('App connection authorization', () => {
       profiles: ['default'],
       defaultProfile: 'default',
     })
-    const authController = await import('../../packages/server/src/controllers/auth')
-    const authMiddleware = await import('../../packages/server/src/middleware/user-auth')
-    const store = await import('../../packages/server/src/db/hermes/app-connections-store')
+    const authController = await import('../../packages/server/src/modules/studio/controllers/auth')
+    const authMiddleware = await import('../../packages/server/src/modules/studio/middleware/auth')
+    const store = await import('../../packages/server/src/modules/studio/repositories/app-connections-store')
     const ctx = {
       request: {
         body: {

@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { createMcuSpeechSegmenter } from '@/api/hermes/mcu-interaction'
+import { createMcuSpeechSegmenter } from '@/api/studio/mcu-interaction'
 import {
   cancelLocalSttStream,
   finishLocalSttStream,
   pushLocalSttStreamChunk,
   startLocalSttStream,
   transcribeSpeech,
-} from '@/api/hermes/stt'
-import { fetchSttSettings, type SttProviderSettingsResponse } from '@/api/hermes/stt-settings'
-import { isServerTtsProvider, synthesizeSpeech } from '@/api/hermes/tts'
+} from '@/api/studio/stt'
+import { fetchSttSettings, type SttProviderSettingsResponse } from '@/api/studio/stt-settings'
+import { isServerTtsProvider, synthesizeSpeech } from '@/api/studio/tts'
 import { useBrowserSpeechRecognition } from '@/composables/useBrowserSpeechRecognition'
 import { useMicRecorder } from '@/composables/useMicRecorder'
 import { usePcmStreamRecorder } from '@/composables/usePcmStreamRecorder'
@@ -152,10 +152,13 @@ const agentDisplayName = computed(() => {
   const agent = session?.agent || session?.codingAgentId || 'hermes'
   return {
     hermes: 'Hermes',
-    claude: 'Claude Code',
-    'claude-code': 'Claude Code',
+    claude: 'Claude',
+    'claude-code': 'Claude',
     codex: 'Codex',
-    'ekko-agent': 'Ekko Agent',
+    grok: 'Grok',
+    opencode: 'OpenCode',
+    dsh: 'DeepSeek Harness',
+    'ekko-agent': 'Ekko',
   }[agent] || agent
 })
 const statusLabel = computed(() => t(`realtimeVoice.status.${mode.value}`, {
@@ -335,6 +338,7 @@ function currentSynthesisRequest(text: string, signal: AbortSignal) {
         model: voiceSettings.doubaoModel.value,
         voice: voiceSettings.doubaoVoice.value,
         stylePrompt: voiceSettings.doubaoStylePrompt.value || undefined,
+        speed: voiceSettings.doubaoSpeed.value || undefined,
       },
     })
   }

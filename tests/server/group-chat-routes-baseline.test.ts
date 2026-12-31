@@ -5,12 +5,16 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { groupChatPublicRoutes, groupChatRoutes, setGroupChatServer } from '../../packages/server/src/routes/hermes/group-chat'
+import { groupChatPublicRoutes, groupChatRoutes, setGroupChatServer } from '../../packages/server/src/modules/studio/routes/group-chat'
 import {
   issueRemoteWorkspaceGrant,
   resetRemoteWorkspaceGrantsForTest,
   revokeRemoteWorkspaceGrantsForRun,
-} from '../../packages/server/src/services/hermes/group-chat/remote-workspace-auth'
+} from '../../packages/server/src/modules/studio/services/group-chat/remote-workspace-auth'
+import {
+  resetAgentStatusRegistryForTests,
+  updateAgentStatus,
+} from '../../packages/server/src/modules/studio/public/agent-status-registry'
 
 function listen(server: HttpServer): Promise<string> {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
@@ -35,6 +39,15 @@ describe('group chat REST route baseline', () => {
   const temporaryDirectories: string[] = []
 
   beforeEach(async () => {
+    resetAgentStatusRegistryForTests()
+    updateAgentStatus('hermes', {
+      installed: true,
+      source: 'user-cli',
+      path: '/usr/local/bin/hermes',
+    })
+    for (const id of ['claude-code', 'codex', 'pi', 'grok', 'opencode', 'dsh'] as const) {
+      updateAgentStatus(id, { installed: true, source: 'user-cli', path: `/usr/local/bin/${id}` })
+    }
     storage = {
       rooms: new Map<string, any>(),
       agents: new Map<string, any[]>(),
@@ -47,6 +60,19 @@ describe('group chat REST route baseline', () => {
       getRoomsForAuthUser: vi.fn(() => []),
       getOwnedRoomsForAuthUser: vi.fn(() => []),
       getRecentMessagesForUI: vi.fn((roomId, limit = 150, offset = 0) => (storage.messages.get(roomId) || []).slice(offset, offset + limit)),
+      getHistoryPageForUI: vi.fn((roomId, limit = 150, beforeMessageId?: string) => {
+        const rows = storage.messages.get(roomId) || []
+        const beforeIndex = beforeMessageId ? rows.findIndex((message: any) => message.id === beforeMessageId) : rows.length
+        if (beforeMessageId && beforeIndex < 0) {
+          return { messages: [], hasMore: false, cursorFound: false }
+        }
+        const start = Math.max(0, beforeIndex - limit)
+        return {
+          messages: rows.slice(start, beforeIndex),
+          hasMore: start > 0,
+          cursorFound: true,
+        }
+      }),
       getMessageCount: vi.fn((roomId) => (storage.messages.get(roomId) || []).length),
       getMessage: vi.fn((messageId) => [...storage.messages.values()].flat().find((message: any) => message.id === messageId) || null),
       getRoomAgents: vi.fn((roomId) => storage.agents.get(roomId) || []),
@@ -149,6 +175,7 @@ describe('group chat REST route baseline', () => {
       getRoomSummaryService: () => roomSummaryService,
       agentClients,
       clearRoomRuntimeState,
+      deleteRoomRuntimeState: vi.fn(async () => {}),
       updateRoomName,
       broadcastRoomMetadata,
       broadcastRoomAgents,
@@ -178,11 +205,12 @@ describe('group chat REST route baseline', () => {
     httpServer.close()
     setGroupChatServer(null as any)
     resetRemoteWorkspaceGrantsForTest()
+    resetAgentStatusRegistryForTests()
     await Promise.all(temporaryDirectories.splice(0).map(path => rm(path, { recursive: true, force: true })))
   })
 
   it('requires name and inviteCode when creating a room', async () => {
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'Room' }),
@@ -201,7 +229,7 @@ describe('group chat REST route baseline', () => {
       summaryProfile: 'default',
     })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/join/ROOM1`)
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/join/ROOM1`)
 
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toEqual({
@@ -238,7 +266,7 @@ describe('group chat REST route baseline', () => {
       maxGuestAgentsPerMember: 1,
     })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/guest-agent-policy`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/guest-agent-policy`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -279,7 +307,7 @@ describe('group chat REST route baseline', () => {
     })
     storage.agents.set('room-1', [remoteAgent])
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/invite-code`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/invite-code`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -309,7 +337,7 @@ describe('group chat REST route baseline', () => {
       workspace: '',
     })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-source/clone`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-source/clone`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'Cloned Room' }),
@@ -338,7 +366,7 @@ describe('group chat REST route baseline', () => {
       agentId: 'agent-route',
       workspace,
     })
-    const endpoint = `${baseUrl}/api/hermes/group-chat/remote-workspace/v1`
+    const endpoint = `${baseUrl}/api/studio/group-chat/remote-workspace/v1`
 
     const unauthorized = await fetch(endpoint, {
       method: 'POST',
@@ -438,7 +466,7 @@ describe('group chat REST route baseline', () => {
     ])
     storage.getOwnedRoomsForAuthUser.mockReturnValue([])
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
       headers: { 'x-test-user': 'member' },
     })
 
@@ -451,8 +479,127 @@ describe('group chat REST route baseline', () => {
     })
   })
 
+  it('projects each visible room persistent Agent roster without runtime-only connection fields', async () => {
+    storage.getRoomsForProfiles.mockReturnValue([
+      { id: 'room-agents', name: 'Agent room', inviteCode: 'AGENTS', lastActiveAt: 300 },
+    ])
+    storage.agents.set('room-agents', [{
+      id: 'row-agent',
+      roomId: 'room-agents',
+      agentId: 'agent-1',
+      agent: 'codex',
+      profile: 'private-profile',
+      provider: 'private-provider',
+      model: 'private-model',
+      apiMode: 'codex_responses',
+      reasoningEffort: 'high',
+      name: 'Builder',
+      description: 'Private description',
+      avatar: '{"type":"generated","seed":"builder"}',
+      invited: 0,
+      connectorId: 'secret-connector',
+      remoteOrigin: 'private-origin',
+      ownerMemberId: 'auth:7',
+    }])
+
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
+      headers: { 'x-test-user': 'member' },
+    })
+
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.rooms[0].agents).toEqual([{
+      id: 'row-agent',
+      roomId: 'room-agents',
+      agentId: 'agent-1',
+      agent: 'codex',
+      name: 'Builder',
+      avatar: '{"type":"generated","seed":"builder"}',
+    }])
+  })
+
+  it('paginates the authorized room list without changing activity order', async () => {
+    storage.getRoomsForProfiles.mockReturnValue([
+      { id: 'room-3', name: 'Third', inviteCode: 'C', lastActiveAt: 100 },
+      { id: 'room-1', name: 'First', inviteCode: 'A', lastActiveAt: 300 },
+      { id: 'room-2', name: 'Second', inviteCode: 'B', lastActiveAt: 200 },
+    ])
+
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms?limit=1&offset=1`, {
+      headers: { 'x-test-user': 'member' },
+    })
+
+    expect(res.status).toBe(200)
+    await expect(res.json()).resolves.toMatchObject({
+      rooms: [{ id: 'room-2', lastActiveAt: 200 }],
+      total: 3,
+      offset: 1,
+      limit: 1,
+      hasMore: true,
+    })
+  })
+
+  it('reports authoritative truncation and serves complete history by stable message id', async () => {
+    storage.rooms.set('room-history', {
+      id: 'room-history',
+      name: 'History Room',
+      inviteCode: 'HISTORY',
+      lastActiveAt: 501,
+    })
+    storage.getRoomsForProfiles.mockReturnValue([storage.rooms.get('room-history')])
+    const retainedMessages = Array.from({ length: 500 }, (_, index) => ({
+      id: `message-${String(index + 1).padStart(4, '0')}`,
+      roomId: 'room-history',
+      senderId: 'member',
+      senderName: 'Member',
+      content: `Message ${index + 1}`,
+      timestamp: index + 1,
+      role: 'user',
+    }))
+    storage.messages.set('room-history', retainedMessages)
+
+    const exactWindow = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-history?limit=150`, {
+      headers: { 'x-test-user': 'member' },
+    })
+    expect(exactWindow.status).toBe(200)
+    await expect(exactWindow.json()).resolves.toMatchObject({
+      total: 500,
+      historyTruncated: false,
+    })
+
+    retainedMessages.push({
+      id: 'message-0501',
+      roomId: 'room-history',
+      senderId: 'member',
+      senderName: 'Member',
+      content: 'Message 501',
+      timestamp: 501,
+      role: 'user',
+    })
+
+    const recent = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-history?limit=150`, {
+      headers: { 'x-test-user': 'member' },
+    })
+    expect(recent.status).toBe(200)
+    await expect(recent.json()).resolves.toMatchObject({
+      total: 501,
+      historyTruncated: true,
+    })
+
+    const history = await fetch(
+      `${baseUrl}/api/studio/group-chat/rooms/room-history?history=1&before=message-0352&limit=150`,
+      { headers: { 'x-test-user': 'member' } },
+    )
+    expect(history.status).toBe(200)
+    const historyBody = await history.json() as any
+    expect(historyBody.messages[0]?.id).toBe('message-0202')
+    expect(historyBody.messages.at(-1)?.id).toBe('message-0351')
+    expect(historyBody.total).toBe(501)
+    expect(historyBody.hasMore).toBe(true)
+  })
+
   it('rejects reserved @all agent names when creating a room', async () => {
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'Room', inviteCode: 'ROOM1', agents: [{ profile: 'default', name: 'all' }] }),
@@ -462,7 +609,7 @@ describe('group chat REST route baseline', () => {
   })
 
   it('creates a room, persists successful agents, and reports agent connection failures', async () => {
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -487,7 +634,7 @@ describe('group chat REST route baseline', () => {
   })
 
   it('persists the selected rolling-summary runtime when creating a room', async () => {
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -557,7 +704,7 @@ describe('group chat REST route baseline', () => {
       lastError: null,
     })
 
-    const configRes = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/config`, {
+    const configRes = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/config`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -582,7 +729,7 @@ describe('group chat REST route baseline', () => {
       room: { id: 'room-1', name: 'Renamed Room' },
     })
 
-    const getRes = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/summary`)
+    const getRes = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/summary`)
     await expect(getRes.json()).resolves.toMatchObject({
       summary: {
         summary: 'Current summary',
@@ -594,7 +741,7 @@ describe('group chat REST route baseline', () => {
       },
     })
 
-    const editRes = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/summary`, {
+    const editRes = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/summary`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ summary: 'Manually corrected summary' }),
@@ -612,7 +759,7 @@ describe('group chat REST route baseline', () => {
       summaryModel: '',
     })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-legacy/config`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-legacy/config`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'Renamed Legacy Room' }),
@@ -632,7 +779,7 @@ describe('group chat REST route baseline', () => {
     storage.agents.set('room-1', [{ id: 'row-agent', agentId: 'agent-1', profile: 'default', name: 'Agent' }])
     storage.members.set('room-1', [{ userId: 'user-1', name: 'Alice' }])
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1?limit=1&offset=1`)
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1?limit=1&offset=1`)
     const body = await res.json()
 
     expect(res.status).toBe(200)
@@ -646,6 +793,25 @@ describe('group chat REST route baseline', () => {
       offset: 1,
       limit: 1,
       hasMore: false,
+    })
+  })
+
+  it('continues REST pagination beyond the Agent context window', async () => {
+    storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1' })
+    storage.getMessageCount.mockReturnValueOnce(580)
+    storage.getRecentMessagesForUI.mockReturnValueOnce([])
+
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1?limit=100&offset=500`)
+    const body = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(body).toMatchObject({
+      messages: [],
+      total: 580,
+      offset: 500,
+      limit: 100,
+      hasMore: true,
+      historyTruncated: true,
     })
   })
 
@@ -665,7 +831,7 @@ describe('group chat REST route baseline', () => {
       agentHandoffUnlimited: 0,
     })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-source/clone`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-source/clone`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'Clone' }),
@@ -688,7 +854,7 @@ describe('group chat REST route baseline', () => {
     storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1' })
     storage.agents.set('room-1', [{ id: 'row-agent', agentId: 'agent-1', profile: 'default', name: 'Agent' }])
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile: 'default', name: 'Second Agent' }),
@@ -725,13 +891,13 @@ describe('group chat REST route baseline', () => {
       connectorId: '',
     }])
 
-    const denied = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/members/guest-1`, {
+    const denied = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/members/guest-1`, {
       method: 'DELETE',
       headers: { 'x-test-user-id': '2' },
     })
     expect(denied.status).toBe(403)
 
-    const removed = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/members/guest-1`, {
+    const removed = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/members/guest-1`, {
       method: 'DELETE',
       headers: { 'x-test-user-id': '1' },
     })
@@ -749,7 +915,7 @@ describe('group chat REST route baseline', () => {
   it('persists the selected provider, model, api mode, and reasoning effort for a room agent', async () => {
     storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1' })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -786,6 +952,7 @@ describe('group chat REST route baseline', () => {
       0,
       {
         agent: 'codex',
+        agentMode: 'scoped',
         provider: 'openai',
         model: 'gpt-test',
         apiMode: 'codex_responses',
@@ -805,17 +972,119 @@ describe('group chat REST route baseline', () => {
     expect(broadcastRoomAgents).toHaveBeenCalledWith('room-1')
   })
 
+  it('rejects adding a room agent that is not installed', async () => {
+    updateAgentStatus('codex', {
+      installed: false,
+      source: 'not-installed',
+      path: '',
+      version: '',
+    })
+    storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1' })
+
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'codex',
+        profile: 'research',
+        provider: 'openai',
+        model: 'gpt-test',
+        apiMode: 'codex_responses',
+      }),
+    })
+
+    expect(res.status).toBe(409)
+    await expect(res.json()).resolves.toMatchObject({
+      code: 'AGENT_NOT_INSTALLED',
+      error: 'Codex is not installed',
+      agent: 'codex',
+    })
+    expect(agentClients.createAgent).not.toHaveBeenCalled()
+    expect(storage.addRoomAgent).not.toHaveBeenCalled()
+  })
+
+  it('creates, adds, and updates Pi room agents through the local API', async () => {
+    const createRoom = await fetch(`${baseUrl}/api/studio/group-chat/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Pi Room',
+        inviteCode: 'PIROOM',
+        agents: [{
+          agent: 'pi',
+          profile: 'default',
+          provider: 'openai',
+          model: 'pi-create-model',
+          apiMode: 'codex_responses',
+          name: 'Pi Creator',
+        }],
+      }),
+    })
+    expect(createRoom.status).toBe(200)
+    expect(agentClients.createAgent).toHaveBeenCalledWith(expect.objectContaining({
+      agent: 'pi',
+      model: 'pi-create-model',
+      apiMode: 'codex_responses',
+    }))
+
+    storage.rooms.set('room-pi', { id: 'room-pi', name: 'Pi Room', inviteCode: 'PIROOM2' })
+    const addAgent = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-pi/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'pi',
+        profile: 'research',
+        provider: 'openai',
+        model: 'pi-add-model',
+        apiMode: 'codex_responses',
+        reasoningEffort: 'medium',
+        name: 'Pi Worker',
+      }),
+    })
+    expect(addAgent.status).toBe(200)
+    const added = await addAgent.json()
+    expect(added.agent).toMatchObject({
+      agent: 'pi',
+      profile: 'research',
+      model: 'pi-add-model',
+      apiMode: 'codex_responses',
+    })
+
+    const updateAgent = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-pi/agents/${added.agent.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'pi',
+        profile: 'research',
+        provider: 'openai',
+        model: 'pi-updated-model',
+        apiMode: 'codex_responses',
+        reasoningEffort: 'high',
+        name: 'Pi Reviewer',
+      }),
+    })
+    expect(updateAgent.status).toBe(200)
+    await expect(updateAgent.json()).resolves.toMatchObject({
+      agent: expect.objectContaining({
+        agent: 'pi',
+        model: 'pi-updated-model',
+        apiMode: 'codex_responses',
+        reasoningEffort: 'high',
+      }),
+    })
+  })
+
   it('rejects incomplete or invalid room agent runtime configuration', async () => {
     storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1' })
 
-    const missingModel = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const missingModel = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile: 'research', provider: 'openai' }),
     })
     expect(missingModel.status).toBe(400)
 
-    const invalidReasoning = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const invalidReasoning = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -827,7 +1096,7 @@ describe('group chat REST route baseline', () => {
     })
     expect(invalidReasoning.status).toBe(400)
 
-    const missingApiMode = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const missingApiMode = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -839,7 +1108,7 @@ describe('group chat REST route baseline', () => {
     })
     expect(missingApiMode.status).toBe(400)
 
-    const invalidApiMode = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const invalidApiMode = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -852,7 +1121,7 @@ describe('group chat REST route baseline', () => {
     })
     expect(invalidApiMode.status).toBe(400)
 
-    const invalidAgent = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const invalidAgent = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -864,7 +1133,7 @@ describe('group chat REST route baseline', () => {
     })
     expect(invalidAgent.status).toBe(400)
 
-    const invalidAvatar = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const invalidAvatar = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -881,7 +1150,7 @@ describe('group chat REST route baseline', () => {
   it('ignores apiMode for Hermes room agents', async () => {
     storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1' })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -921,7 +1190,7 @@ describe('group chat REST route baseline', () => {
       invited: 0,
     }])
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents/row-agent`, {
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents/row-agent`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -957,6 +1226,7 @@ describe('group chat REST route baseline', () => {
       'Reviews changes',
       {
         agent: 'codex',
+        agentMode: 'scoped',
         provider: 'openai',
         model: 'new-model',
         apiMode: 'codex_responses',
@@ -972,11 +1242,135 @@ describe('group chat REST route baseline', () => {
     expect(broadcastRoomAgents).toHaveBeenCalledWith('room-1')
   })
 
+  it.each(['codex', 'dsh'] as const)('uses global CLI configuration for %s without persisting scoped overrides', async agent => {
+    storage.rooms.set('room-global', { id: 'room-global', name: 'Global Room', inviteCode: 'GLOBAL1' })
+
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-global/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent,
+        agentMode: 'global',
+        profile: 'research',
+        provider: 'must-not-persist',
+        model: 'must-not-persist',
+        apiMode: 'chat_completions',
+        reasoningEffort: 'high',
+        name: 'Global Codex',
+      }),
+    })
+
+    expect(res.status).toBe(200)
+    await expect(res.json()).resolves.toMatchObject({
+      agent: expect.objectContaining({
+        agent,
+        agentMode: 'global',
+        provider: '',
+        model: '',
+        apiMode: '',
+        reasoningEffort: '',
+      }),
+    })
+    expect(agentClients.createAgent).toHaveBeenCalledWith(expect.objectContaining({
+      agent,
+      agentMode: 'global',
+      provider: '',
+      model: '',
+      apiMode: '',
+      reasoningEffort: '',
+    }))
+    expect(storage.addRoomAgent.mock.calls.at(-1)?.[6]).toMatchObject({
+      agent,
+      agentMode: 'global',
+      provider: '',
+      model: '',
+      apiMode: '',
+      reasoningEffort: '',
+    })
+
+    const unsupported = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-global/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'ekko',
+        agentMode: 'global',
+        profile: 'research',
+        name: 'Global Ekko',
+      }),
+    })
+    expect(unsupported.status).toBe(400)
+    await expect(unsupported.json()).resolves.toEqual({
+      error: 'Global mode is only available for Claude, Codex, Pi, and Grok',
+    })
+  })
+
+  it('rejects a concurrent update for the same room agent before runtime and persistence can interleave', async () => {
+    storage.rooms.set('room-lock', { id: 'room-lock', name: 'Room', inviteCode: 'LOCK' })
+    storage.agents.set('room-lock', [{
+      id: 'row-lock', roomId: 'room-lock', agentId: 'agent-lock', agent: 'hermes', profile: 'default',
+      provider: 'openai', model: 'old', apiMode: '', reasoningEffort: '', name: 'Worker', description: '', invited: 0,
+    }])
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    agentClients.createAgent.mockImplementationOnce(async (cfg: any) => {
+      await blocked
+      return { ...cfg, joinRoom: vi.fn(async () => ({})), disconnect: vi.fn() }
+    })
+    const request = (model: string) => fetch(`${baseUrl}/api/studio/group-chat/rooms/room-lock/agents/row-lock`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: 'hermes', profile: 'default', provider: 'openai', model, name: 'Worker' }),
+    })
+
+    const first = request('first')
+    await vi.waitFor(() => expect(agentClients.createAgent).toHaveBeenCalled())
+    const second = await request('second')
+    expect(second.status).toBe(409)
+    expect(await second.json()).toEqual({ error: 'Agent configuration update is already in progress' })
+    const removed = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-lock/agents/row-lock`, { method: 'DELETE' })
+    expect(removed.status).toBe(409)
+    expect(await removed.json()).toEqual({ error: 'Agent configuration update is already in progress' })
+    expect(storage.removeRoomAgent).not.toHaveBeenCalledWith('room-lock', 'row-lock')
+    const roomRemoved = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-lock`, { method: 'DELETE' })
+    expect(roomRemoved.status).toBe(409)
+    expect(await roomRemoved.json()).toEqual({ error: 'Agent configuration update is already in progress' })
+    release()
+    expect((await first).status).toBe(200)
+  })
+
+  it('rejects agent updates and removals while room deletion is already in progress', async () => {
+    storage.rooms.set('room-delete-lock', { id: 'room-delete-lock', name: 'Room', inviteCode: 'DELETE' })
+    storage.agents.set('room-delete-lock', [{
+      id: 'row-delete-lock', roomId: 'room-delete-lock', agentId: 'agent-delete-lock', agent: 'hermes',
+      profile: 'default', provider: 'openai', model: 'old', apiMode: '', reasoningEffort: '',
+      name: 'Worker', description: '', invited: 0,
+    }])
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    roomSummaryService.runExclusive.mockImplementationOnce(async (_roomId: string, task: () => unknown) => {
+      await blocked
+      return task()
+    })
+
+    const deleting = fetch(`${baseUrl}/api/studio/group-chat/rooms/room-delete-lock`, { method: 'DELETE' })
+    await vi.waitFor(() => expect(roomSummaryService.runExclusive).toHaveBeenCalled())
+    const update = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-delete-lock/agents/row-delete-lock`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: 'hermes', profile: 'default', provider: 'openai', model: 'new', name: 'Worker' }),
+    })
+    expect(update.status).toBe(409)
+    expect(await update.json()).toEqual({ error: 'Room deletion is already in progress' })
+    const remove = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-delete-lock/agents/row-delete-lock`, { method: 'DELETE' })
+    expect(remove.status).toBe(409)
+    expect(await remove.json()).toEqual({ error: 'Room deletion is already in progress' })
+    release()
+    expect((await deleting).status).toBe(200)
+  })
+
   it('removes an agent by row id and disconnects runtime by persisted agent id', async () => {
     const agent = { id: 'row-agent', roomId: 'room-1', agentId: 'agent-1', profile: 'default', name: 'Agent' }
     storage.agents.set('room-1', [agent])
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/agents/row-agent`, { method: 'DELETE' })
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/agents/row-agent`, { method: 'DELETE' })
     const body = await res.json()
 
     expect(res.status).toBe(200)
@@ -990,7 +1384,7 @@ describe('group chat REST route baseline', () => {
   it('clears room context and runtime state while returning the updated room', async () => {
     storage.rooms.set('room-1', { id: 'room-1', name: 'Room', inviteCode: 'ROOM1', totalTokens: 99, sessionSeed: 'old' })
 
-    const res = await fetch(`${baseUrl}/api/hermes/group-chat/rooms/room-1/clear-context`, { method: 'POST' })
+    const res = await fetch(`${baseUrl}/api/studio/group-chat/rooms/room-1/clear-context`, { method: 'POST' })
     const body = await res.json()
 
     expect(res.status).toBe(200)

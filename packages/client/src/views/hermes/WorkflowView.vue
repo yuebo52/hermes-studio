@@ -40,6 +40,15 @@ import {
   workflowRunBudgetSnapshot,
   type WorkflowRunBudgetChoice,
 } from '@/utils/workflow-run-budget'
+import {
+  buildScheduleExpression,
+  parseScheduleExpression,
+  scheduleWeekdayOptions,
+  SCHEDULE_HOUR_OPTIONS,
+  SCHEDULE_MINUTE_OPTIONS,
+  SCHEDULE_MONTH_DAY_OPTIONS,
+  type ScheduleFrequency,
+} from '@/utils/schedule-frequency'
 import { createConnectedAgentTransaction, type CanvasTransaction } from '@/utils/workflow-canvas'
 import {
   createWorkflowAuthoringEdge,
@@ -52,7 +61,7 @@ import {
   workflowLoopBodyNodeIds,
 } from '@/utils/workflow-edge-authoring'
 import WorkflowAgentNode from '@/components/hermes/workflow/WorkflowAgentNode.vue'
-import { isAuthModelProvider } from '@/utils/codingAgentProviders'
+import { canScopedCodingAgentUseProvider } from '@/utils/codingAgentProviders'
 import WorkflowFieldHelp from '@/components/hermes/workflow/WorkflowFieldHelp.vue'
 import WorkflowConditionEdge from '@/components/hermes/workflow/WorkflowConditionEdge.vue'
 import FolderPicker from '@/components/hermes/chat/FolderPicker.vue'
@@ -64,7 +73,7 @@ import PageSidebarFooter from '@/components/layout/PageSidebarFooter.vue'
 import { useAppStore } from '@/stores/hermes/app'
 import { useChatStore } from '@/stores/hermes/chat'
 import { useProfilesStore } from '@/stores/hermes/profiles'
-import { uploadRuntimeFiles } from '@/api/hermes/files'
+import { uploadRuntimeFiles } from '@/api/studio/files'
 import {
   approveWorkflowNode,
   batchDeleteWorkflows,
@@ -91,7 +100,7 @@ import {
   type WorkflowRunRecord,
   type WorkflowRecord,
   type WorkflowViewport,
-} from '@/api/hermes/workflows'
+} from '@/api/studio/workflows'
 import {
   listWorkflowsSocket,
   onWorkflowStatusError,
@@ -99,10 +108,10 @@ import {
   subscribeWorkflowStatuses,
   type WorkflowRuntimeState,
   type WorkflowRuntimeStatus,
-} from '@/api/hermes/workflow-socket'
+} from '@/api/studio/workflow-socket'
 import { fetchSkills } from '@/api/hermes/skills'
-import { fetchSession } from '@/api/hermes/sessions'
-import { inferCodingAgentApiMode, normalizeCodingAgentApiMode } from '@/api/coding-agents'
+import { fetchSession } from '@/api/studio/sessions'
+import { inferCodingAgentApiMode, normalizeCodingAgentApiMode, type ChatCodingAgentId } from '@/api/coding-agents'
 import { buildWorkflowSkillOptions, workflowAgentToSkillTarget } from '@/utils/hermes/workflow-skills'
 import type {
   WorkflowAgentNodeData,
@@ -111,13 +120,18 @@ import type {
   WorkflowSelectOption,
 } from '@/components/hermes/workflow/types'
 import type { AvailableModelGroup } from '@/api/hermes/system'
+import {
+  fetchAgentStatusSnapshot,
+  isAgentStatusAvailable,
+  type AgentStatusSnapshot,
+} from '@/api/agent-status'
 
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const appStore = useAppStore()
 const chatStore = useChatStore()
@@ -140,6 +154,7 @@ const workflowImportConfirmVisible = ref(false)
 const workflowImportPreview = ref<Awaited<ReturnType<typeof previewWorkflowImport>> | null>(null)
 const workflowImportProfile = ref('default')
 const workflowImportConfirming = ref(false)
+const agentStatusSnapshot = ref<AgentStatusSnapshot | null>(null)
 const WORKFLOW_CHAT_PANEL_MIN_WIDTH = 360
 const WORKFLOW_CHAT_PANEL_DEFAULT_WIDTH = 560
 const WORKFLOW_CANVAS_MIN_WIDTH = 360
@@ -338,7 +353,12 @@ const persistedWorkflowScheduleStartNodes = ref<Record<string, WorkflowSelectOpt
 const workflowScheduleModalVisible = ref(false)
 const workflowScheduleSubmitting = ref(false)
 const editingWorkflowScheduleId = ref<string | null>(null)
-const workflowScheduleCron = ref('@daily')
+const workflowScheduleFrequency = ref<ScheduleFrequency | null>(null)
+const workflowScheduleHour = ref(9)
+const workflowScheduleMinute = ref(0)
+const workflowScheduleWeekday = ref(1)
+const workflowScheduleMonthDay = ref(1)
+const workflowScheduleCron = ref('')
 const workflowScheduleTimezone = ref(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
 const workflowScheduleEnabled = ref(true)
 const workflowScheduleInput = ref('')
@@ -393,21 +413,56 @@ const workflowSchedulePendingIds = ref<Set<string>>(new Set())
 let edgePreviewTimer: number | null = null
 let workflowBudgetClock: number | null = null
 
-const agentOptions = computed<WorkflowSelectOption[]>(() => [
+const workflowAgentDefinitions: WorkflowSelectOption[] = [
   { label: 'Hermes', value: 'hermes' },
-  { label: 'Claude Code', value: 'claude-code' },
+  { label: 'Ekko', value: 'ekko-agent' },
+  { label: 'Claude', value: 'claude-code' },
   { label: 'Codex', value: 'codex' },
-])
+  { label: 'Pi', value: 'pi' },
+  { label: 'Grok', value: 'grok' },
+  { label: 'OpenCode', value: 'opencode' },
+  { label: 'DeepSeek Harness', value: 'dsh' },
+]
+
+const agentOptions = computed<WorkflowSelectOption[]>(() => workflowAgentDefinitions.map((option) => {
+  const disabled = !isAgentStatusAvailable(agentStatusSnapshot.value, option.value)
+  return {
+    ...option,
+    disabled,
+    label: disabled ? `${option.label} · ${t('codingAgents.notInstalled')}` : option.label,
+  }
+}))
+
+const firstAvailableWorkflowAgent = computed(() =>
+  agentOptions.value.find(option => !option.disabled)?.value || null,
+)
+
+function workflowAgentDisplayName(agent: string): string {
+  return String(workflowAgentDefinitions.find(option => option.value === agent)?.label || agent)
+}
+
+async function refreshAgentAvailability() {
+  try {
+    agentStatusSnapshot.value = await fetchAgentStatusSnapshot()
+  } catch {
+    agentStatusSnapshot.value = null
+  }
+}
 const workflowRunBudgetOptions = computed(() => WORKFLOW_RUN_BUDGET_PRESETS.map(option => ({
   value: option.value,
   label: t(`workflow.budget.options.${option.value}`),
 })))
-const workflowSchedulePresetOptions = computed(() => [
-  { label: t('workflow.schedule.presets.hourly'), value: '@hourly' },
-  { label: t('workflow.schedule.presets.daily'), value: '@daily' },
-  { label: t('workflow.schedule.presets.weekly'), value: '@weekly' },
-  { label: t('workflow.schedule.presets.monthly'), value: '@monthly' },
+const workflowScheduleOptions = computed(() => [
+  { label: t('workflow.schedule.presets.everyMinute'), value: 'every-minute' },
+  { label: t('workflow.schedule.presets.every5Minutes'), value: 'every-5-minutes' },
+  { label: t('workflow.schedule.presets.every30Minutes'), value: 'every-30-minutes' },
+  { label: t('workflow.schedule.presets.hourly'), value: 'hourly' },
+  { label: t('workflow.schedule.presets.daily'), value: 'daily' },
+  { label: t('workflow.schedule.presets.weekly'), value: 'weekly' },
+  { label: t('workflow.schedule.presets.monthly'), value: 'monthly' },
+  { label: t('workflow.schedule.presets.custom'), value: 'custom' },
 ])
+const workflowScheduleWeekdays = computed(() => scheduleWeekdayOptions(locale.value))
 const workflowScheduleStartNodeOptions = computed(() => persistedWorkflowScheduleStartNodes.value[activeWorkflowId.value] || [])
 const workflowScheduleFormTitle = computed(() => t(editingWorkflowScheduleId.value ? 'workflow.schedule.editTitle' : 'workflow.schedule.createTitle'))
 const workflowScheduleSubmitLabel = computed(() => t(editingWorkflowScheduleId.value ? 'workflow.schedule.save' : 'workflow.schedule.create'))
@@ -591,6 +646,7 @@ function makeNode(
   position: { x: number; y: number },
   data: Partial<WorkflowAgentNodeEditableData> & { status?: WorkflowNodeStatus } = {},
 ): WorkflowNode {
+  const agent = data.agent || firstAvailableWorkflowAgent.value || 'hermes'
   return {
     id,
     type: 'agent',
@@ -599,10 +655,12 @@ function makeNode(
     style: { width: `${WORKFLOW_NODE_DEFAULT_WIDTH}px`, height: `${WORKFLOW_NODE_DEFAULT_HEIGHT}px` },
     data: {
       title,
-      agent: data.agent || agentOptions.value[0]?.value || 'hermes',
+      agent,
+      agentMode: data.agentMode === 'global' && ['claude-code', 'codex', 'pi', 'grok', 'opencode', 'dsh'].includes(agent) ? 'global' : 'scoped',
       provider: data.provider || defaultModelSelection.value.provider,
       model: data.model || defaultModelSelection.value.model,
       apiMode: data.apiMode || defaultApiMode(data.provider || defaultModelSelection.value.provider),
+      agentPreset: data.agentPreset,
       reasoningEffort: data.reasoningEffort || 'default',
       input: data.input || '',
       skills: data.skills || [],
@@ -611,8 +669,8 @@ function makeNode(
       orchestration: { join: data.orchestration?.join === 'any' ? 'any' : 'all' },
       status: data.status || 'idle',
       agentOptions: agentOptions.value,
-      skillOptions: skillOptionsForAgent(data.agent || agentOptions.value[0]?.value || 'hermes'),
-      skillsLoading: skillsLoadingForAgent(data.agent || agentOptions.value[0]?.value || 'hermes'),
+      skillOptions: skillOptionsForAgent(agent),
+      skillsLoading: skillsLoadingForAgent(agent),
       modelGroups: modelGroups.value,
       onUpdate: updateNodeData,
       onUploadImages: uploadNodeImages,
@@ -626,6 +684,10 @@ function makeInitialNodes(): WorkflowNode[] {
 
 const nodes = ref<WorkflowNode[]>(makeInitialNodes())
 const edges = ref<WorkflowEdge[]>([])
+
+function unavailableWorkflowAgent() {
+  return nodes.value.find(node => !isAgentStatusAvailable(agentStatusSnapshot.value, node.data.agent))
+}
 
 const edgeEditorEdge = computed(() => edges.value.find(edge => edge.id === edgeEditorId.value) || null)
 function workflowEditorNodeName(nodeId: string): string {
@@ -865,6 +927,7 @@ onMounted(() => {
   window.addEventListener('resize', handleWorkflowChatPanelViewportResize)
   window.addEventListener('keydown', handleWorkflowUndoShortcut)
   handleWorkflowChatPanelViewportResize()
+  void refreshAgentAvailability()
   void initializeWorkflowPage()
 })
 
@@ -971,7 +1034,10 @@ function defaultApiMode(provider: string) {
 function normalizeNodeModel(data: WorkflowAgentNodeData): Pick<WorkflowAgentNodeData, 'provider' | 'model' | 'apiMode'> {
   const availableGroups = data.agent === 'hermes'
     ? modelGroups.value
-    : modelGroups.value.filter(group => !isAuthModelProvider(group.provider))
+    : modelGroups.value.filter(group => canScopedCodingAgentUseProvider(
+        data.agent as ChatCodingAgentId,
+        group.provider,
+      ))
   const currentGroup = availableGroups.find(group => group.provider === data.provider)
   if (currentGroup?.models.includes(data.model)) {
     return { provider: data.provider, model: data.model, apiMode: data.apiMode || defaultApiMode(data.provider) }
@@ -1024,9 +1090,11 @@ function serializeWorkflowNodes(source: WorkflowNode[]): unknown[] {
     data: {
       title: node.data.title,
       agent: node.data.agent,
+      agentMode: node.data.agentMode,
       provider: node.data.provider,
       model: node.data.model,
       apiMode: node.data.apiMode,
+      agentPreset: node.data.agentPreset,
       reasoningEffort: node.data.reasoningEffort,
       input: node.data.input,
       skills: [...node.data.skills],
@@ -1082,9 +1150,11 @@ function normalizeStoredNode(raw: unknown, index: number): WorkflowNode {
     position,
     {
       agent: data.agent,
+      agentMode: data.agentMode === 'global' ? 'global' : 'scoped',
       provider: data.provider,
       model: data.model,
       apiMode: data.apiMode,
+      agentPreset: data.agentPreset,
       reasoningEffort: typeof data.reasoningEffort === 'string' ? data.reasoningEffort : 'default',
       input: data.input,
       skills: Array.isArray(data.skills) ? data.skills.filter(item => typeof item === 'string') : [],
@@ -1692,13 +1762,51 @@ async function clearSelectedWorkflowRun() {
 }
 
 function resetWorkflowScheduleForm(schedule?: WorkflowScheduleRecord) {
+  const savedSchedule = schedule?.schedule || ''
+  const parsedSchedule = parseScheduleExpression(savedSchedule)
   editingWorkflowScheduleId.value = schedule?.id || null
-  workflowScheduleCron.value = schedule?.schedule || '@daily'
+  workflowScheduleCron.value = savedSchedule
+  workflowScheduleFrequency.value = savedSchedule ? parsedSchedule.frequency : null
+  workflowScheduleHour.value = parsedSchedule.hour
+  workflowScheduleMinute.value = parsedSchedule.minute
+  workflowScheduleWeekday.value = parsedSchedule.weekday
+  workflowScheduleMonthDay.value = parsedSchedule.monthDay
   workflowScheduleTimezone.value = schedule?.timezone || (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
   workflowScheduleEnabled.value = schedule?.enabled ?? true
   workflowScheduleInput.value = schedule?.input || ''
   workflowScheduleStartNodeIds.value = [...(schedule?.start_node_ids || [])]
   workflowScheduleTimeoutMinutes.value = schedule?.timeout_ms == null ? null : schedule.timeout_ms / 60_000
+}
+
+function syncGeneratedWorkflowSchedule() {
+  if (!workflowScheduleFrequency.value || workflowScheduleFrequency.value === 'custom') return
+  workflowScheduleCron.value = buildScheduleExpression({
+    frequency: workflowScheduleFrequency.value,
+    hour: workflowScheduleHour.value,
+    minute: workflowScheduleMinute.value,
+    weekday: workflowScheduleWeekday.value,
+    monthDay: workflowScheduleMonthDay.value,
+  })
+}
+
+function handleWorkflowScheduleFrequency(value: ScheduleFrequency | null) {
+  const previous = workflowScheduleFrequency.value
+  workflowScheduleFrequency.value = value
+  if (!value) {
+    workflowScheduleCron.value = ''
+  } else if (value === 'custom') {
+    if (previous !== 'custom') workflowScheduleCron.value = ''
+  } else {
+    syncGeneratedWorkflowSchedule()
+  }
+}
+
+function setWorkflowScheduleHour(value: number) { workflowScheduleHour.value = value; syncGeneratedWorkflowSchedule() }
+function setWorkflowScheduleMinute(value: number) { workflowScheduleMinute.value = value; syncGeneratedWorkflowSchedule() }
+function setWorkflowScheduleWeekday(value: number) { workflowScheduleWeekday.value = value; syncGeneratedWorkflowSchedule() }
+function setWorkflowScheduleMonthDay(value: number) {
+  workflowScheduleMonthDay.value = value
+  syncGeneratedWorkflowSchedule()
 }
 
 function setPersistedWorkflowScheduleStartNodes(workflow: WorkflowDocument) {
@@ -2452,10 +2560,13 @@ function workflowValidationError(): string | null {
 
   for (const node of nodes.value) {
     const label = workflowNodeLabel(node)
+    if (node.data.agent === 'dsh' && (!node.data.agentPreset || node.data.agentPresetReady === false)) return t('dshPresets.selectMode')
     if (!node.data.title.trim()) return t('workflow.validation.nodeNameRequired', { node: node.id })
-    if (!node.data.provider.trim()) return t('workflow.validation.providerRequired', { node: label })
-    if (!node.data.model.trim()) return t('workflow.validation.modelRequired', { node: label })
-    if (node.data.agent !== 'hermes' && !node.data.apiMode) {
+    const usesGlobalCodingAgent = ['claude-code', 'codex', 'pi', 'grok', 'opencode', 'dsh'].includes(node.data.agent)
+      && node.data.agentMode === 'global'
+    if (!usesGlobalCodingAgent && !node.data.provider.trim()) return t('workflow.validation.providerRequired', { node: label })
+    if (!usesGlobalCodingAgent && !node.data.model.trim()) return t('workflow.validation.modelRequired', { node: label })
+    if (!usesGlobalCodingAgent && node.data.agent !== 'hermes' && !node.data.apiMode) {
       return t('workflow.validation.apiModeRequired', { node: label })
     }
     if (!node.data.input.trim()) return t('workflow.validation.inputRequired', { node: label })
@@ -2559,6 +2670,14 @@ async function confirmWorkflowRunBudget() {
 
 async function executeWorkflowWithBudget(timeoutMs: number | undefined): Promise<boolean> {
   if (!activeWorkflowId.value || executingWorkflow.value || selectedWorkflowRunId.value) return false
+  await refreshAgentAvailability()
+  const unavailableAgentNode = unavailableWorkflowAgent()
+  if (unavailableAgentNode) {
+    message.warning(t('codingAgents.installRequired', {
+      agent: workflowAgentDisplayName(unavailableAgentNode.data.agent),
+    }))
+    return false
+  }
   const workflowId = activeWorkflowId.value
   const saved = await saveActiveWorkflow({ quiet: true })
   if (!saved) return false
@@ -2681,17 +2800,21 @@ function updateNodeData(id: string, patch: Partial<WorkflowAgentNodeEditableData
   if (selectedWorkflowRunId.value) return
   nodes.value = nodes.value.map<WorkflowNode>((node) => {
     if (node.id !== id) return node
+    const agentChanged = typeof patch.agent === 'string' && patch.agent !== node.data.agent
+    const nextAgent = typeof patch.agent === 'string' ? patch.agent : node.data.agent
     const data = {
       ...node.data,
       ...patch,
-      skills: typeof patch.agent === 'string' && patch.agent !== node.data.agent ? [] : patch.skills ?? node.data.skills,
+      ...(agentChanged ? { agentPreset: undefined, agentPresetReady: undefined } : {}),
+      ...(agentChanged && !['claude-code', 'codex', 'pi', 'grok', 'opencode', 'dsh'].includes(nextAgent) ? { agentMode: 'scoped' as const } : {}),
+      skills: agentChanged ? [] : patch.skills ?? node.data.skills,
     }
     return {
       ...node,
       style: patch.images ? expandNodeHeightForImages(node.style, patch.images.length) : node.style,
       data: withRuntimeNodeData({
         ...data,
-        ...(typeof patch.agent === 'string' && patch.agent !== node.data.agent ? normalizeNodeModel(data) : {}),
+        ...(agentChanged ? normalizeNodeModel(data) : {}),
       }),
     }
   })
@@ -3019,6 +3142,11 @@ async function addAgentNode() {
   if (selectedWorkflowRunId.value) return
   if (!activeWorkflowId.value) {
     message.warning(t('workflow.actions.createWorkflowFirst'))
+    return
+  }
+  await refreshAgentAvailability()
+  if (!firstAvailableWorkflowAgent.value) {
+    message.warning(t('codingAgents.notInstalled'))
     return
   }
   const id = `agent-${nextNodeIndex.value}`
@@ -3388,12 +3516,65 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
         </section>
         <section class="workflow-schedule-form">
           <h3>{{ workflowScheduleFormTitle }}</h3>
-          <label>{{ t('workflow.schedule.cron') }}
-            <NInput v-model:value="workflowScheduleCron" :placeholder="t('workflow.schedule.cronPlaceholder')" :aria-label="t('workflow.schedule.cron')" />
+          <label>{{ t('workflow.schedule.frequency') }}
+            <NSelect
+              data-testid="workflow-schedule-frequency"
+              :value="workflowScheduleFrequency"
+              :options="workflowScheduleOptions"
+              :placeholder="t('workflow.schedule.selectFrequency')"
+              :aria-label="t('workflow.schedule.frequency')"
+              clearable
+              @update:value="handleWorkflowScheduleFrequency"
+            />
           </label>
-          <div class="workflow-schedule-presets">
-            <NButton v-for="preset in workflowSchedulePresetOptions" :key="String(preset.value)" size="tiny" @click="workflowScheduleCron = String(preset.value)">{{ preset.label }}</NButton>
-          </div>
+          <label v-if="workflowScheduleFrequency === 'hourly'">{{ t('scheduleBuilder.minute') }}
+            <NSelect
+              data-testid="workflow-schedule-minute"
+              :value="workflowScheduleMinute"
+              :options="SCHEDULE_MINUTE_OPTIONS"
+              :aria-label="t('scheduleBuilder.minute')"
+              @update:value="setWorkflowScheduleMinute"
+            />
+          </label>
+          <label v-if="workflowScheduleFrequency === 'weekly'">{{ t('scheduleBuilder.weekday') }}
+            <NSelect
+              data-testid="workflow-schedule-weekday"
+              :value="workflowScheduleWeekday"
+              :options="workflowScheduleWeekdays"
+              :aria-label="t('scheduleBuilder.weekday')"
+              @update:value="setWorkflowScheduleWeekday"
+            />
+          </label>
+          <label v-if="workflowScheduleFrequency === 'monthly'">{{ t('scheduleBuilder.monthDay') }}
+            <NSelect
+              data-testid="workflow-schedule-month-day"
+              :value="workflowScheduleMonthDay"
+              :options="SCHEDULE_MONTH_DAY_OPTIONS"
+              @update:value="setWorkflowScheduleMonthDay"
+            />
+          </label>
+          <label v-if="workflowScheduleFrequency === 'daily' || workflowScheduleFrequency === 'weekly' || workflowScheduleFrequency === 'monthly'">{{ t('scheduleBuilder.time') }}
+            <div class="workflow-schedule-time-fields">
+              <NSelect
+                data-testid="workflow-schedule-hour"
+                :value="workflowScheduleHour"
+                :options="SCHEDULE_HOUR_OPTIONS"
+                :aria-label="t('scheduleBuilder.hour')"
+                @update:value="setWorkflowScheduleHour"
+              />
+              <span>:</span>
+              <NSelect
+                data-testid="workflow-schedule-minute"
+                :value="workflowScheduleMinute"
+                :options="SCHEDULE_MINUTE_OPTIONS"
+                :aria-label="t('scheduleBuilder.minute')"
+                @update:value="setWorkflowScheduleMinute"
+              />
+            </div>
+          </label>
+          <label v-if="workflowScheduleFrequency === 'custom'">{{ t('workflow.schedule.cron') }}
+            <NInput data-testid="workflow-schedule-custom" v-model:value="workflowScheduleCron" :placeholder="t('workflow.schedule.cronPlaceholder')" :aria-label="t('workflow.schedule.cron')" />
+          </label>
           <label>{{ t('workflow.schedule.timezone') }}
             <NInput v-model:value="workflowScheduleTimezone" :placeholder="t('workflow.schedule.timezonePlaceholder')" :aria-label="t('workflow.schedule.timezone')" />
           </label>
@@ -3402,7 +3583,7 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
             <NInput v-model:value="workflowScheduleInput" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" :placeholder="t('workflow.schedule.initialInputPlaceholder')" />
           </label>
           <label>{{ t('workflow.schedule.startNodes') }}
-            <NSelect v-model:value="workflowScheduleStartNodeIds" multiple :options="workflowScheduleStartNodeOptions" :placeholder="t('workflow.schedule.startNodesPlaceholder')" />
+            <NSelect data-testid="workflow-schedule-start-nodes" v-model:value="workflowScheduleStartNodeIds" multiple :options="workflowScheduleStartNodeOptions" :placeholder="t('workflow.schedule.startNodesPlaceholder')" />
           </label>
           <label>{{ t('workflow.schedule.timeout') }}
             <NInputNumber v-model:value="workflowScheduleTimeoutMinutes" :min="0.1" :max="1440" :precision="1" :placeholder="t('workflow.schedule.timeoutPlaceholder')" />
@@ -4954,7 +5135,8 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
 .workflow-schedule-actions { margin-top: 10px; }
 .workflow-schedule-form { display: flex; flex-direction: column; gap: 12px; }.workflow-schedule-form h3 { margin: 0; }
 .workflow-schedule-form label { display: flex; flex-direction: column; gap: 6px; color: $text-secondary; font-size: 13px; }.workflow-schedule-form .workflow-schedule-checkbox { display: block; }
-.workflow-schedule-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -6px; }.workflow-schedule-submit { justify-content: flex-end; }
+.workflow-schedule-time-fields { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; }
+.workflow-schedule-submit { justify-content: flex-end; }
 @media (max-width: $breakpoint-mobile) { .workflow-schedules-layout { grid-template-columns: 1fr; } }
 
 .workflow-flow {

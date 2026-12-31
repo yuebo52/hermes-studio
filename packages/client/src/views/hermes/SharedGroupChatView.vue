@@ -5,7 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, NInput, NModal, useMessage } from 'naive-ui'
 import GroupChatPanel from '@/components/hermes/group-chat/GroupChatPanel.vue'
 import ProfileAvatar from '@/components/hermes/profiles/ProfileAvatar.vue'
-import { getStoredUserId, type RoomAgent } from '@/api/hermes/group-chat'
+import { getStoredUserId, type RoomAgent } from '@/api/studio/group-chat'
 import type { ProfileAvatar as ProfileAvatarData } from '@/api/hermes/profiles'
 import {
     createGuestAgentHandoff,
@@ -13,7 +13,7 @@ import {
     requestGuestAgentPairing,
     type GroupAgentPairingRequest,
     type RemoteGroupAgentDescriptor,
-} from '@/api/hermes/group-chat-agent-link'
+} from '@/api/studio/group-chat-agent-link'
 import { GROUP_CHAT_MEMBER_REMOVED, useGroupChatStore } from '@/stores/hermes/group-chat'
 import { generateClientUuid } from '@/utils/client-random'
 import { copyToClipboard } from '@/utils/clipboard'
@@ -102,7 +102,7 @@ function normalizeTargetOrigin(value: string): string {
 
 function encodePairingCode(agent: RemoteGroupAgentDescriptor): string {
     const json = JSON.stringify({
-        protocolVersion: 1,
+        protocolVersion: 2,
         cloudOrigin: window.location.origin,
         pairingTicket,
         agent,
@@ -110,7 +110,7 @@ function encodePairingCode(agent: RemoteGroupAgentDescriptor): string {
     const bytes = new TextEncoder().encode(json)
     let binary = ''
     bytes.forEach(byte => { binary += String.fromCharCode(byte) })
-    return `HGC1.${btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')}`
+    return `HGC2.${btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')}`
 }
 
 function clearPairingPoll(): void {

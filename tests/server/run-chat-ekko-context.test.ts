@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { respondToEkkoToolApproval } from '../../packages/server/src/services/ekko-agent/approvals'
-import { respondToEkkoClarification } from '../../packages/server/src/services/ekko-agent/clarifications'
+import { respondToEkkoToolApproval } from '../../packages/server/src/modules/ekko/services/approvals'
+import { respondToEkkoClarification } from '../../packages/server/src/modules/ekko/services/clarifications'
+
+const saveTaskPlanMock = vi.hoisted(() => vi.fn())
+vi.mock('../../packages/server/src/modules/studio/repositories/task-plan-store', () => ({ saveTaskPlan: saveTaskPlanMock }))
 
 const getSessionMock = vi.hoisted(() => vi.fn())
 const createSessionMock = vi.hoisted(() => vi.fn())
@@ -29,7 +32,7 @@ const recordSessionUsageMock = vi.hoisted(() => vi.fn())
 const startWorkspaceRunCheckpointMock = vi.hoisted(() => vi.fn())
 const completeWorkspaceRunCheckpointMock = vi.hoisted(() => vi.fn())
 
-vi.mock('../../packages/server/src/db/hermes/session-store', () => ({
+vi.mock('../../packages/server/src/modules/studio/repositories/session-store', () => ({
   getSession: getSessionMock,
   createSession: createSessionMock,
   addMessage: addMessageMock,
@@ -39,27 +42,27 @@ vi.mock('../../packages/server/src/db/hermes/session-store', () => ({
   updateSessionStats: updateSessionStatsMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/model-config', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/model-config', () => ({
   resolveBridgeRunModelConfig: resolveBridgeRunModelConfigMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/compression', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../packages/server/src/services/hermes/run-chat/compression')>()
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/compression', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../packages/server/src/modules/studio/services/chat-run/compression')>()
   return {
     ...actual,
     buildCompressedHistory: buildCompressedHistoryMock,
   }
 })
 
-vi.mock('../../packages/server/src/services/ekko-agent/manager', () => ({
+vi.mock('../../packages/server/src/modules/ekko/services/manager', () => ({
   getGlobalEkkoAgent: getGlobalEkkoAgentMock,
 }))
 
-vi.mock('../../packages/server/src/services/ekko-agent/mcp', () => ({
+vi.mock('../../packages/server/src/modules/ekko/services/mcp', () => ({
   resolveEkkoMcpServers: vi.fn(() => undefined),
 }))
 
-vi.mock('../../packages/server/src/services/ekko-agent/provider-runtime', () => ({
+vi.mock('../../packages/server/src/modules/ekko/services/provider-runtime', () => ({
   resolveEkkoProviderRuntimeConfig: resolveEkkoProviderRuntimeConfigMock,
 }))
 
@@ -79,23 +82,53 @@ vi.mock('../../packages/ekko-agent/src', () => ({
   resolveModelProviderConfigs: resolveModelProviderConfigsMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/hermes-profile', () => ({
+vi.mock('../../packages/server/src/modules/studio/public/chat-agent-runtime', async () => {
+  const approvals = await import('../../packages/server/src/modules/ekko/services/approvals')
+  const clarifications = await import('../../packages/server/src/modules/ekko/services/clarifications')
+  const reasoning = await import('../../packages/ekko-agent/src/model/messages')
+  return {
+    createChatEkkoAuthorizedProviderFetch: vi.fn(() => vi.fn()),
+    getChatEkkoAgent: getGlobalEkkoAgentMock,
+    resolveChatEkkoMcpServers: vi.fn(() => undefined),
+    resolveChatEkkoProviderRuntimeConfig: resolveEkkoProviderRuntimeConfigMock,
+    createChatEkkoModelClient: vi.fn(() => ({
+      provider: 'test',
+      requestStyle: 'custom-runtime',
+      capabilities: {
+        streaming: false,
+        tools: true,
+        vision: false,
+        jsonMode: false,
+        systemPrompt: true,
+      },
+    })),
+    resolveChatEkkoModelProviderConfigs: resolveModelProviderConfigsMock,
+    getChatEkkoModelRequestTimeoutMs: vi.fn(() => 300_000),
+    waitForChatEkkoToolApproval: approvals.waitForEkkoToolApproval,
+    waitForChatEkkoClarification: clarifications.waitForEkkoClarification,
+    chatEkkoAgentReasoningText: reasoning.agentReasoningText,
+    normalizeChatEkkoAgentReasoning: reasoning.normalizeAgentReasoning,
+    serializeChatEkkoAgentReasoningDetails: reasoning.serializeAgentReasoningDetails,
+  }
+})
+
+vi.mock('../../packages/server/src/modules/studio/public/profile-config', () => ({
   getProfileDir: vi.fn(() => '/tmp/hermes-default'),
 }))
 
-vi.mock('../../packages/server/src/services/hermes/pet-state-socket', () => ({
+vi.mock('../../packages/server/src/modules/studio/public/pet-events', () => ({
   observeRunChatPetEvent: vi.fn(),
 }))
 
-vi.mock('../../packages/server/src/services/logger', () => ({
+vi.mock('../../packages/server/src/modules/studio/public/logging', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }))
 
-vi.mock('../../packages/server/src/services/usage-recorder', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/usage/usage-recorder', () => ({
   recordSessionUsage: recordSessionUsageMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/workspace-diff-tracker', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/workspace-diff-tracker', () => ({
   startWorkspaceRunCheckpoint: startWorkspaceRunCheckpointMock,
   completeWorkspaceRunCheckpoint: completeWorkspaceRunCheckpointMock,
 }))
@@ -124,6 +157,20 @@ function makeHarness() {
   const sessionMap = new Map<string, any>([['session-1', state]])
   const events: Array<{ event: string; payload: any }> = []
   return { nsp, socket, sessionMap, state, events }
+}
+
+function continuationContext(subagentId = 'child-background') {
+  return {
+    version: 1 as const,
+    subagentId,
+    originRunId: 'run-parent',
+    originStep: 1,
+    messages: [
+      { role: 'user' as const, content: 'run checks in the background' },
+      { role: 'assistant' as const, content: 'Validation is running.' },
+    ],
+    memoryPolicy: 'disabled' as const,
+  }
 }
 
 describe('ekko-agent context usage events', () => {
@@ -177,6 +224,37 @@ describe('ekko-agent context usage events', () => {
     completeWorkspaceRunCheckpointMock.mockReturnValue(null)
   })
 
+  it('persists plan snapshots before broadcasting and records update_plan calls in chat history', async () => {
+    const plan = {
+      runId: 'run-plan', planId: 'run-plan', revision: 1, executionState: 'running',
+      createdAt: 100, updatedAt: 100,
+      plan: [{ id: 'a', step: 'Inspect', status: 'in_progress' }],
+    }
+    const toolCall = { id: 'call-plan', name: 'update_plan', arguments: { plan: plan.plan } }
+    agentRunMock.mockImplementationOnce(async (input: any) => {
+      input.onEvent({ type: 'run.started', runId: 'run-plan', maxSteps: 3 })
+      input.onEvent({ type: 'model.message', runId: 'run-plan', step: 1, message: { role: 'assistant', content: '', toolCalls: [toolCall] } })
+      input.onPlanUpdate(plan)
+      input.onEvent({ type: 'plan.updated', runId: 'run-plan', plan })
+      input.onEvent({ type: 'tool.completed', runId: 'run-plan', step: 1, toolCallId: 'call-plan', toolName: 'update_plan',
+        result: { ok: true, content: JSON.stringify(plan), data: plan }, durationMs: 1 })
+      return { runId: 'run-plan', output: { role: 'assistant', content: 'Working' }, steps: [], messages: [], events: [] }
+    })
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
+    const { nsp, socket, sessionMap, events } = makeHarness()
+    await handleEkkoAgentRun(nsp as any, socket as any, {
+      session_id: 'session-1', input: 'Plan work', coding_agent_id: 'ekko-agent',
+      onEvent: (event: string, payload: any) => {
+        if (event === 'plan.updated') expect(saveTaskPlanMock).toHaveBeenCalledWith(expect.objectContaining({ session_id: 'session-1', revision: 1 }))
+        events.push({ event, payload })
+      },
+    }, 'default', sessionMap, vi.fn(() => false))
+    expect(events).toContainEqual({ event: 'plan.updated', payload: expect.objectContaining({ plan_id: 'run-plan', execution_state: 'running', plan: plan.plan }) })
+    const rows = addMessagesMock.mock.calls.flatMap(call => call[0])
+    expect(rows).toContainEqual(expect.objectContaining({ role: 'tool', tool_name: 'update_plan', content: JSON.stringify(plan) }))
+    expect(rows).toContainEqual(expect.objectContaining({ role: 'assistant', tool_calls: [expect.objectContaining({ function: expect.objectContaining({ name: 'update_plan' }) })] }))
+  })
+
   it('bridges Ekko tool approval requests through the existing chat events', async () => {
     agentRunMock.mockImplementationOnce(async (input: any) => {
       input.onEvent({ type: 'run.started', runId: 'run-approval', maxSteps: 3 })
@@ -204,7 +282,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 5_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -223,6 +301,9 @@ describe('ekko-agent context usage events', () => {
         command: 'rm -rf build',
         choices: ['once', 'session', 'always', 'deny'],
         allow_permanent: true,
+        timeout_ms: 300_000,
+        remaining_timeout_ms: 300_000,
+        requested_at: expect.any(Number),
         permission_key: 'terminal:delete',
         session_id: 'session-1',
       }),
@@ -262,7 +343,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 5_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -281,6 +362,8 @@ describe('ekko-agent context usage events', () => {
         question: 'Which option should I use?',
         choices: ['A', 'B'],
         timeout_ms: 300_000,
+        remaining_timeout_ms: 300_000,
+        requested_at: expect.any(Number),
         session_id: 'session-1',
       }),
     })
@@ -323,7 +406,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 5_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -380,7 +463,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 5_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -416,7 +499,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 5_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -452,7 +535,7 @@ describe('ekko-agent context usage events', () => {
       input.onEvent({ type: 'run.started', runId: 'run-failed', maxSteps: 3 })
       throw new Error('provider failed')
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -494,7 +577,7 @@ describe('ekko-agent context usage events', () => {
       error.name = 'AbortError'
       throw error
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -524,7 +607,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 5_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -551,6 +634,50 @@ describe('ekko-agent context usage events', () => {
     }))
   })
 
+  it('forwards trusted group-chat memory evidence separately from the model envelope', async () => {
+    agentRunMock.mockResolvedValueOnce({
+      runId: 'run-group-memory',
+      output: { role: 'assistant', content: '好的。' },
+      steps: [],
+      messages: [],
+      events: [],
+      contextEstimate: { contextTokens: 5_000 },
+    })
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
+    const { nsp, socket, sessionMap } = makeHarness()
+
+    await handleEkkoAgentRun(nsp as any, socket as any, {
+      session_id: 'session-1',
+      input: 'Group chat system: reply now.\n<group_chat_summary>Agent roster</group_chat_summary>\nCurrent message: 请记住叫我老爷',
+      memory_input: '请记住叫我老爷',
+      memory_write_policy: 'explicit-only',
+      source: 'group_chat',
+      session_source: 'group_chat',
+      coding_agent_id: 'ekko-agent',
+    }, 'default', sessionMap, vi.fn(() => false))
+
+    expect(agentRunMock).toHaveBeenCalledWith(expect.objectContaining({
+      memoryInput: expect.objectContaining({
+        messages: [{ role: 'user', content: '请记住叫我老爷' }],
+        writePolicy: 'explicit-only',
+        origin: {
+          host: 'hermes-studio',
+          namespace: 'group-chat',
+          contextId: 'session-1',
+        },
+        recallScopes: [
+          { type: 'profile' },
+          { type: 'context', namespace: 'studio.group-chat', id: 'session-1' },
+          { type: 'session', id: 'session-1' },
+        ],
+      }),
+      messages: expect.arrayContaining([expect.objectContaining({
+        role: 'user',
+        content: expect.stringContaining('<group_chat_summary>'),
+      })]),
+    }))
+  })
+
   it('uses the Hermes Responses default reasoning effort when none is selected', async () => {
     agentRunMock.mockResolvedValueOnce({
       runId: 'run-1',
@@ -560,7 +687,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 5_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -588,7 +715,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 5_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -666,7 +793,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 30_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, state, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -750,26 +877,6 @@ describe('ekko-agent context usage events', () => {
       provider: 'test-provider',
       isEstimated: false,
     })
-    runInput.onMemoryUsage({
-      purpose: 'ekko-memory-summary',
-      usage: { inputTokens: 21, outputTokens: 4, cacheReadTokens: 7 },
-      model: 'ekko-summary-model',
-      callIndex: 1,
-    })
-    expect(recordSessionUsageMock).toHaveBeenCalledWith({
-      sessionId: 'session-1',
-      runId: expect.stringMatching(/^memory-summary:.+:call:1$/),
-      source: 'ekko_agent',
-      agent: 'ekko_agent',
-      usageScope: 'model_call',
-      purpose: 'ekko-memory-summary',
-      apiCalls: 1,
-      usage: { inputTokens: 21, outputTokens: 4, cacheReadTokens: 7 },
-      profile: 'default',
-      model: 'ekko-summary-model',
-      provider: 'test-provider',
-      isEstimated: false,
-    })
     expect(updateSessionMock).toHaveBeenCalledWith('session-1', expect.objectContaining({
       ended_at: null,
       end_reason: null,
@@ -809,7 +916,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 6_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, state, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -888,6 +995,7 @@ describe('ekko-agent context usage events', () => {
       cacheReadTokens: 3,
       cacheWriteTokens: 2,
       reasoningTokens: 1,
+      continuationContext: continuationContext(),
     })
 
     expect(state.backgroundTasks['child-background']).toEqual(expect.objectContaining({
@@ -1003,6 +1111,7 @@ describe('ekko-agent context usage events', () => {
         cacheReadTokens: 0,
         cacheWriteTokens: 0,
         reasoningTokens: 0,
+        continuationContext: continuationContext(),
       })
       expect(dequeueNextQueuedRun).not.toHaveBeenCalled()
       return {
@@ -1018,7 +1127,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 6_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, state } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1048,8 +1157,15 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 6_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
-    const { nsp, socket, sessionMap, events } = makeHarness()
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
+    const { nsp, socket, sessionMap, state, events } = makeHarness()
+    state.messages.push({
+      id: 99,
+      session_id: 'session-1',
+      role: 'user',
+      content: 'This message was sent after the background task started.',
+      timestamp: 2,
+    })
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
       session_id: 'session-1',
@@ -1060,7 +1176,26 @@ describe('ekko-agent context usage events', () => {
       autonomous: true,
       background_delegation_id: 'child-background',
       onEvent: (event: string, payload: any) => events.push({ event, payload }),
-    }, 'default', sessionMap, vi.fn(() => false), true)
+    }, 'default', sessionMap, vi.fn(() => false), true, {
+      runtime: 'ekko',
+      ...continuationContext(),
+    })
+
+    expect(buildCompressedHistoryMock).not.toHaveBeenCalled()
+    expect(agentRunMock).toHaveBeenCalledWith(expect.objectContaining({
+      contextKey: 'session-1:background-callback:child-background',
+      memoryEnabled: false,
+      ephemeralContext: true,
+      skillReviewEnabled: false,
+      messages: expect.arrayContaining([
+        expect.objectContaining({ role: 'user', content: 'run checks in the background' }),
+        expect.objectContaining({ role: 'user', content: 'Background subtask result: Validation passed.' }),
+      ]),
+    }))
+    const callbackMessages = agentRunMock.mock.calls[0][0].messages
+    expect(callbackMessages).not.toContainEqual(expect.objectContaining({
+      content: 'This message was sent after the background task started.',
+    }))
 
     expect(events).toEqual(expect.arrayContaining([
       expect.objectContaining({
@@ -1093,7 +1228,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1131,7 +1266,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1171,7 +1306,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1208,7 +1343,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1270,7 +1405,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1309,7 +1444,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1363,7 +1498,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 6_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1387,6 +1522,26 @@ describe('ekko-agent context usage events', () => {
         content: 'continue from the checkpoint',
       },
     ])
+    expect(agentRunMock.mock.calls[0][0].memoryInput).toEqual({
+      messages: [{ role: 'user', content: 'continue from the checkpoint' }],
+      writePolicy: 'automatic',
+      origin: {
+        host: 'hermes-studio',
+        namespace: 'single-chat',
+        contextId: 'session-1',
+      },
+      recallScopes: [
+        { type: 'profile' },
+        { type: 'context', namespace: 'studio.single-chat', id: 'session-1' },
+        { type: 'session', id: 'session-1' },
+      ],
+      writeScopes: [
+        { type: 'profile' },
+        { type: 'context', namespace: 'studio.single-chat', id: 'session-1' },
+        { type: 'session', id: 'session-1' },
+      ],
+      defaultWriteScope: { type: 'profile' },
+    })
     expect(buildCompressedHistoryMock).toHaveBeenCalledWith(
       'session-1',
       'default',
@@ -1456,7 +1611,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 6_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1517,7 +1672,7 @@ describe('ekko-agent context usage events', () => {
       abortError.name = 'AbortError'
       throw abortError
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, state, events } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1530,6 +1685,7 @@ describe('ekko-agent context usage events', () => {
     expect(addMessagesMock).toHaveBeenCalledWith([
       expect.objectContaining({
         role: 'assistant',
+        run_marker: 'run-abort',
         tool_calls: [{
           id: 'call-search',
           type: 'function',
@@ -1556,12 +1712,19 @@ describe('ekko-agent context usage events', () => {
       }),
       expect.objectContaining({
         role: 'tool',
+        run_marker: 'run-abort',
         content: '{"skills":["apikey-image-gen"]}',
         tool_call_id: 'call-search',
         tool_name: 'skill_list',
       }),
     ])
-    expect(state.messages.slice(-2).map((message: any) => message.role)).toEqual(['assistant', 'tool'])
+    expect(state.messages.slice(-2).map((message: any) => ({
+      role: message.role,
+      runMarker: message.runMarker,
+    }))).toEqual([
+      { role: 'assistant', runMarker: 'run-abort' },
+      { role: 'tool', runMarker: 'run-abort' },
+    ])
     expect(events.some(item => item.event === 'run.failed')).toBe(false)
   })
 
@@ -1605,7 +1768,7 @@ describe('ekko-agent context usage events', () => {
       abortError.name = 'AbortError'
       throw abortError
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1616,6 +1779,7 @@ describe('ekko-agent context usage events', () => {
 
     const rows = addMessagesMock.mock.calls[0][0]
     expect(rows.map((row: any) => row.role)).toEqual(['assistant', 'tool', 'tool'])
+    expect(rows.map((row: any) => row.run_marker)).toEqual(['run-multi', 'run-multi', 'run-multi'])
     expect(rows[2]).toEqual(expect.objectContaining({
       tool_call_id: 'call-two',
       finish_reason: 'error',
@@ -1669,7 +1833,7 @@ describe('ekko-agent context usage events', () => {
         contextEstimate: { contextTokens: 6_000 },
       }
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap } = makeHarness()
 
     await handleEkkoAgentRun(nsp as any, socket as any, {
@@ -1692,7 +1856,7 @@ describe('ekko-agent context usage events', () => {
       events: [],
       contextEstimate: { contextTokens: 12_000 },
     })
-    const { handleEkkoAgentRun } = await import('../../packages/server/src/services/hermes/run-chat/handle-ekko-agent-run')
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
     const { nsp, socket, sessionMap, state } = makeHarness()
     state.messages = [
       {
@@ -1818,4 +1982,24 @@ describe('ekko-agent context usage events', () => {
     ])
     expect(runInput.messages.some((message: any) => message.content === 'orphan result')).toBe(false)
   })
+
+  it('uses the same resolved MCP snapshot for Ekko tools and guidance on consecutive turns', async () => {
+    const { handleEkkoAgentRun } = await import('../../packages/server/src/modules/studio/services/chat-run/handle-ekko-agent-run')
+    const { nsp, socket, sessionMap } = makeHarness()
+    for (const enabled of [true, false]) {
+      const servers = { 'ekko-studio-api': { command: 'studio', enabled } }
+      await handleEkkoAgentRun(nsp as any, socket as any, {
+        session_id: 'session-1', input: 'Hello', coding_agent_id: 'ekko-agent',
+        instructions: 'Custom instructions', resolved_mcp_servers: servers,
+      }, 'default', sessionMap, vi.fn(() => false))
+      const run = agentRunMock.mock.calls.at(-1)![0]
+      expect(run.toolContext.mcpServers).toBe(servers)
+      const instructions = run.messages.filter((m: any) => m.role === 'system').map((m: any) => m.content).join('\n')
+      expect(instructions).toContain('Custom instructions')
+      expect(instructions.includes('ekko_studio_api_openapi_get')).toBe(enabled)
+      expect(instructions).not.toContain('ekko_studio_update_plan')
+      expect(run.onPlanUpdate).toBeTypeOf('function')
+    }
+  })
+
 })

@@ -15,38 +15,44 @@ const ekkoBackgroundMock = vi.hoisted(() => ({
   abort: vi.fn(async () => 0),
 }))
 
-vi.mock('../../packages/server/src/db/hermes/session-store', () => ({
+vi.mock('../../packages/server/src/modules/studio/repositories/session-store', () => ({
   updateSession: updateSessionMock,
   updateSessionStats: updateSessionStatsMock,
 }))
 
-vi.mock('../../packages/server/src/services/logger', () => ({
+vi.mock('../../packages/server/src/modules/studio/public/logging', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/bridge-message', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/bridge-message', () => ({
   flushBridgePendingToDb: flushBridgePendingToDbMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/response-stream', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/response-stream', () => ({
   flushResponseRunToDb: flushResponseRunToDbMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/compression', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/compression', () => ({
   replaceState: replaceStateMock,
 }))
 
-vi.mock('../../packages/server/src/services/hermes/run-chat/usage', () => ({
+vi.mock('../../packages/server/src/modules/studio/services/chat-run/usage', () => ({
   calcAndUpdateUsage: calcAndUpdateUsageMock,
 }))
 
-vi.mock('../../packages/server/src/services/agent-runner/coding-agent-run-manager', () => ({
+vi.mock('../../packages/server/src/modules/coding-agents/services/runtime/run-manager', () => ({
   codingAgentRunManager: codingAgentRunManagerMock,
 }))
 
-vi.mock('../../packages/server/src/services/ekko-agent/manager', () => ({
+vi.mock('../../packages/server/src/modules/ekko/services/manager', () => ({
   hasGlobalEkkoBackgroundTasks: ekkoBackgroundMock.has,
   abortGlobalEkkoBackgroundTasks: ekkoBackgroundMock.abort,
+}))
+
+vi.mock('../../packages/server/src/modules/studio/public/chat-agent-runtime', () => ({
+  chatCodingAgentRunManager: codingAgentRunManagerMock,
+  hasChatEkkoBackgroundTasks: ekkoBackgroundMock.has,
+  abortChatEkkoBackgroundTasks: ekkoBackgroundMock.abort,
 }))
 
 function makeHarness() {
@@ -75,7 +81,7 @@ describe('run chat abort goal handling', () => {
   it('aborts detached Ekko background tasks after the parent run has finished', async () => {
     ekkoBackgroundMock.has.mockReturnValue(true)
     ekkoBackgroundMock.abort.mockResolvedValue(1)
-    const { handleAbort } = await import('../../packages/server/src/services/hermes/run-chat/abort')
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
     const { emit, nsp, socket } = makeHarness()
     const state = {
       messages: [],
@@ -121,7 +127,7 @@ describe('run chat abort goal handling', () => {
   })
 
   it('pauses an active goal and clears hidden goal continuations when aborting a CLI run', async () => {
-    const { handleAbort } = await import('../../packages/server/src/services/hermes/run-chat/abort')
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
     const { emit, nsp, socket } = makeHarness()
     const state = {
       messages: [],
@@ -201,7 +207,7 @@ describe('run chat abort goal handling', () => {
   })
 
   it('releases local working state when a CLI interrupt does not sync before timeout', async () => {
-    const { handleAbort } = await import('../../packages/server/src/services/hermes/run-chat/abort')
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
     const { emit, nsp, socket } = makeHarness()
     const state = {
       messages: [],
@@ -251,7 +257,7 @@ describe('run chat abort goal handling', () => {
 
 
   it('stops a workflow-scoped coding-agent run instead of misrouting abort through the bridge', async () => {
-    const { handleAbort } = await import('../../packages/server/src/services/hermes/run-chat/abort')
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
     const { emit, nsp, socket } = makeHarness()
     codingAgentRunManagerMock.hasSession.mockReturnValue(true)
     codingAgentRunManagerMock.stop.mockReturnValue(true)
@@ -296,7 +302,7 @@ describe('run chat abort goal handling', () => {
   })
 
   it('stops a coding-agent run even when chat-run state was not marked working', async () => {
-    const { handleAbort } = await import('../../packages/server/src/services/hermes/run-chat/abort')
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
     const { emit, nsp, socket } = makeHarness()
     const sessionMap = new Map()
     codingAgentRunManagerMock.hasSession.mockReturnValue(true)
@@ -314,6 +320,71 @@ describe('run chat abort goal handling', () => {
     expect(flushResponseRunToDbMock).toHaveBeenCalledWith(expect.objectContaining({
       source: 'coding_agent',
     }), 'session-1')
+    expect(emit).toHaveBeenCalledWith('abort.completed', expect.objectContaining({
+      session_id: 'session-1',
+      synced: true,
+    }))
+  })
+
+  it('destroys the bridge session and reports abort.timeout when bridge.interrupt throws a non-missing error', async () => {
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
+    const { emit, nsp, socket } = makeHarness()
+    const state = {
+      messages: [],
+      isWorking: true,
+      isAborting: false,
+      runId: 'bridge-run-1',
+      profile: 'default',
+      events: [],
+      queue: [],
+      source: 'cli',
+    } as any
+    const sessionMap = new Map([['session-1', state]])
+    const bridge = {
+      interrupt: vi.fn(async () => { throw new Error('IPC timeout') }),
+      goalPause: vi.fn(async () => {}),
+      destroy: vi.fn(async () => ({ destroyed: true })),
+    }
+
+    await handleAbort(nsp as any, socket as any, 'session-1', sessionMap, bridge, vi.fn())
+
+    expect(bridge.destroy).toHaveBeenCalledWith('session-1', 'default')
+    expect(emit).toHaveBeenCalledWith('abort.timeout', expect.objectContaining({
+      session_id: 'session-1',
+      run_id: 'bridge-run-1',
+      synced: false,
+    }))
+    expect(emit).toHaveBeenCalledWith('abort.completed', expect.objectContaining({
+      session_id: 'session-1',
+      synced: false,
+    }))
+    expect(state.isWorking).toBe(false)
+  })
+
+  it('does not emit abort.timeout or destroy when bridge.interrupt reports unknown session', async () => {
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
+    const { emit, nsp, socket } = makeHarness()
+    const state = {
+      messages: [],
+      isWorking: true,
+      isAborting: false,
+      runId: 'bridge-run-2',
+      profile: 'default',
+      events: [],
+      queue: [],
+      source: 'cli',
+    } as any
+    const sessionMap = new Map([['session-1', state]])
+    const bridge = {
+      interrupt: vi.fn(async () => { throw new Error('unknown session: session-1') }),
+      goalPause: vi.fn(async () => {}),
+      destroy: vi.fn(async () => ({ destroyed: false })),
+    }
+
+    await handleAbort(nsp as any, socket as any, 'session-1', sessionMap, bridge, vi.fn())
+
+    expect(bridge.destroy).not.toHaveBeenCalled()
+    expect(emit).not.toHaveBeenCalledWith('abort.timeout', expect.anything())
     expect(emit).toHaveBeenCalledWith('abort.completed', expect.objectContaining({
       session_id: 'session-1',
       synced: true,

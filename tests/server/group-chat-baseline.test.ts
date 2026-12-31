@@ -13,19 +13,20 @@ import {
 import {
   defaultGroupChatWorkspace,
   type GroupChatServer,
-} from '../../packages/server/src/services/hermes/group-chat'
+} from '../../packages/server/src/modules/studio/sockets/group-chat'
 import {
   GroupAgentRelayServer,
+  GroupAgentOutboundRelayManager,
   redactRelaySecrets,
   relayRoomWorkspace,
   validateRelayRunRequest,
-} from '../../packages/server/src/services/hermes/group-chat/agent-relay'
-import { AgentClient } from '../../packages/server/src/services/hermes/group-chat/agent-clients'
+} from '../../packages/server/src/modules/studio/services/group-chat/agent-relay'
+import { AgentClient } from '../../packages/server/src/modules/studio/services/group-chat/agent-clients'
 import {
   authenticateRemoteWorkspaceGrant,
   resetRemoteWorkspaceGrantsForTest,
-} from '../../packages/server/src/services/hermes/group-chat/remote-workspace-auth'
-import { performRemoteWorkspaceAction } from '../../packages/server/src/services/hermes/group-chat/remote-workspace-files'
+} from '../../packages/server/src/modules/studio/services/group-chat/remote-workspace-auth'
+import { performRemoteWorkspaceAction } from '../../packages/server/src/modules/studio/services/group-chat/remote-workspace-files'
 
 describe('group chat baseline behavior', () => {
   let harness: Awaited<ReturnType<typeof createTestGroupChatServer>>
@@ -78,7 +79,7 @@ describe('group chat baseline behavior', () => {
 
   it('accepts Relay mention depths governed by bounded or unlimited room policy', () => {
     const request = {
-      protocolVersion: 1,
+      protocolVersion: 2,
       runId: '11111111-2222-4333-8444-555555555555',
       room: { id: 'room-1', name: 'Room 1' },
       members: [],
@@ -124,6 +125,49 @@ describe('group chat baseline behavior', () => {
     expect(joined.members).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'Alice', connectionStatus: 'online' }),
     ]))
+  })
+
+  it('includes the current summary state when entering or reconnecting to a room', async () => {
+    const storage = groupServer.getStorage()
+    storage.saveRoom('room-summary', 'Summary Room', 'SUMMARY1')
+    const summary = groupServer.getRoomSummaryService().getState('room-summary')
+    expect(storage.claimRoomSummaryRun('room-summary', summary, 'summary-run', Date.now() + 60_000)).toBe(true)
+    const guest = await connectGroupChatClient(port, 'summary-guest', 'Guest')
+    harness.sockets.push(guest)
+    const joined = await emitAck<any>(guest, 'join', { roomId: 'room-summary', inviteCode: 'SUMMARY1' })
+    expect(joined.roomSummary).toMatchObject({ roomId: 'room-summary', status: 'summarizing' })
+    storage.saveRoomSummary({ ...joined.roomSummary, status: 'success', summary: 'Updated summary', updatedAt: Date.now() })
+    const rejoined = await emitAck<any>(guest, 'join', { roomId: 'room-summary', inviteCode: 'SUMMARY1' })
+    expect(rejoined.roomSummary).toMatchObject({ status: 'success', summary: 'Updated summary' })
+  })
+
+  it('honors the requested initial history page size when joining', async () => {
+    const storage = groupServer.getStorage()
+    storage.saveRoom('room-history-limit', 'History Limit', 'HISTORY1')
+    for (let index = 1; index <= 200; index += 1) {
+      storage.saveMessageAndRefreshRoom({
+        id: `msg-${String(index).padStart(3, '0')}`,
+        roomId: 'room-history-limit',
+        senderId: 'user-a',
+        senderName: 'Alice',
+        content: `message ${index}`,
+        timestamp: index,
+        role: 'user',
+      } as any)
+    }
+
+    const alice = await connectGroupChatClient(port, 'user-a', 'Alice')
+    harness.sockets.push(alice)
+    const joined = await emitAck<any>(alice, 'join', {
+      roomId: 'room-history-limit',
+      inviteCode: 'HISTORY1',
+      historyLimit: 50,
+    })
+
+    expect(joined.messages).toHaveLength(50)
+    expect(joined.messages[0]?.id).toBe('msg-151')
+    expect(joined.messages.at(-1)?.id).toBe('msg-200')
+    expect(joined).toMatchObject({ total: 200, hasMore: true })
   })
 
   it('broadcasts persisted human members as offline after their socket disconnects', async () => {
@@ -208,6 +252,24 @@ describe('group chat baseline behavior', () => {
       name: 'Invalid Guest',
       inviteCode: 'INVALID',
     })).resolves.toBe('Unauthorized')
+  })
+
+  it('atomically binds mobile human messages to separate group roots', async () => {
+    const storage = groupServer.getStorage()
+    storage.saveRoom('push-room', 'Push Room', 'PUSH')
+    const phone = await connectGroupChatClient(port, 'owner', 'Owner')
+    harness.sockets.push(phone)
+    await emitAck(phone, 'join', { roomId: 'push-room', name: 'Owner', inviteCode: 'PUSH' })
+    const serverSocket = groupServer.getIO().of('/group-chat').sockets.get(phone.id!)!
+    serverSocket.data.pushActor = { userId: 7, deviceId: 'phone-a', studioDeviceId: 'studio-a' }
+    const first = await emitAck<any>(phone, 'message', { roomId: 'push-room', content: 'First', handoffChainId: 'spoof' })
+    const second = await emitAck<any>(phone, 'message', { roomId: 'push-room', content: 'Second' })
+    expect(first.error).toBeUndefined()
+    expect(second.error).toBeUndefined()
+    const targets = harness.db.prepare('SELECT * FROM run_push_targets ORDER BY created_at').all() as any[]
+    expect(targets.map(target => target.run_id)).toEqual([first.id, second.id])
+    expect(targets.every(target => target.device_id === 'phone-a' && target.studio_device_id === 'studio-a' && target.kind === 'group')).toBe(true)
+    expect(storage.getRecentMessagesForUI('push-room')).toHaveLength(2)
   })
 
   it('allows only the room owner to broadcast with @all', async () => {
@@ -386,7 +448,7 @@ describe('group chat baseline behavior', () => {
   })
 
   it('keeps pairing tickets single-use and replaces them with revocable reconnect credentials', async () => {
-    const relayStore = await import('../../packages/server/src/services/hermes/group-chat/agent-relay-store')
+    const relayStore = await import('../../packages/server/src/modules/studio/services/group-chat/agent-relay-store')
     const storage = groupServer.getStorage()
     storage.saveRoom('room-1', 'Shared Room', 'ROOM1')
     storage.updateRoomGuestAgentPolicy('room-1', {
@@ -405,11 +467,20 @@ describe('group chat baseline behavior', () => {
       ownerName: 'Guest',
       targetOrigin: 'http://127.0.0.1:8648',
       agent: relayStore.normalizeRemoteGroupAgentDescriptor({
-        agent: 'hermes',
+        agent: 'pi',
         profile: 'default',
-        name: 'Remote',
+        provider: 'openai',
+        model: 'pi-remote-model',
+        apiMode: 'codex_responses',
+        name: 'Remote Pi',
       }),
       now: 1_000,
+    })
+    expect(created.request.agent).toMatchObject({
+      agent: 'pi',
+      model: 'pi-remote-model',
+      apiMode: 'codex_responses',
+      name: 'Remote Pi',
     })
 
     expect(relayStore.getGroupAgentPairingRequestForRequester(
@@ -454,7 +525,7 @@ describe('group chat baseline behavior', () => {
     )).toBeNull()
     expect(storage.getRoomAgents('room-1')).toEqual([])
 
-    const { getDb } = await import('../../packages/server/src/db')
+    const { getDb } = await import('../../packages/server/src/modules/studio/infrastructure/database/index')
     getDb()!.prepare('UPDATE gc_room_agents SET removedAt = 0 WHERE id = ?').run(roomAgent.id)
     expect(storage.getRoomAgents('room-1')).toHaveLength(1)
     storage.init()
@@ -462,7 +533,7 @@ describe('group chat baseline behavior', () => {
   })
 
   it('keeps Agent handoffs draft until the target service submits the selected Agent', async () => {
-    const relayStore = await import('../../packages/server/src/services/hermes/group-chat/agent-relay-store')
+    const relayStore = await import('../../packages/server/src/modules/studio/services/group-chat/agent-relay-store')
     const requestSecret = 'request_secret_abcdefghijklmnopqrstuvwxyz123456'
     const pairingTicket = 'pairing_ticket_abcdefghijklmnopqrstuvwxyz123456'
     const draft = relayStore.createGroupAgentPairingHandoff({
@@ -476,11 +547,12 @@ describe('group chat baseline behavior', () => {
       now: 1_000,
     })
     const agent = relayStore.normalizeRemoteGroupAgentDescriptor({
-      agent: 'codex',
+      agent: 'pi',
       profile: 'default',
       provider: 'openai',
       model: 'gpt-test',
-      name: 'Remote Codex',
+      apiMode: 'codex_responses',
+      name: 'Remote Pi',
     })
 
     expect(draft.status).toBe('draft')
@@ -496,7 +568,10 @@ describe('group chat baseline behavior', () => {
       requestSecret,
       agent,
       1_100,
-    )).toMatchObject({ status: 'pending', agent: { name: 'Remote Codex' } })
+    )).toMatchObject({
+      status: 'pending',
+      agent: { agent: 'pi', name: 'Remote Pi', apiMode: 'codex_responses' },
+    })
     expect(relayStore.submitGroupAgentPairingHandoff(
       draft.id,
       requestSecret,
@@ -514,8 +589,60 @@ describe('group chat baseline behavior', () => {
     expect(relayStore.claimGroupAgentPairingTicket(pairingTicket, 1_300)).toBeNull()
   })
 
+  it('connects and edits an approved Agent through the real outbound and inbound relay sockets', async () => {
+    const relayStore = await import('../../packages/server/src/modules/studio/services/group-chat/agent-relay-store')
+    const storage = groupServer.getStorage()
+    storage.saveRoom('room-approved', 'Approved Room', 'APPROVED1')
+    storage.updateRoomGuestAgentPolicy('room-approved', {
+      allowGuestAgents: true,
+      maxGuestAgentsPerMember: 1,
+      allowRemoteWorkspaceAccess: false,
+    })
+    const agent = relayStore.normalizeRemoteGroupAgentDescriptor({
+      agent: 'hermes', profile: 'default', name: 'Approved Agent',
+    })
+    const created = relayStore.createGroupAgentPairingRequest({
+      roomId: 'room-approved', ownerMemberId: 'guest-approved', ownerName: 'Guest',
+      targetOrigin: 'http://127.0.0.1:8648', agent,
+    })
+    relayStore.decideGroupAgentPairingRequest(created.request.id, true, 1)
+    vi.spyOn(AgentClient.prototype, 'connect').mockResolvedValue()
+    vi.spyOn(AgentClient.prototype, 'joinRoom').mockResolvedValue({
+      roomId: 'room-approved', roomName: 'Approved Room', inviteCode: 'APPROVED1',
+      members: [], messages: [], rooms: ['room-approved'],
+    })
+    const relayServer = new GroupAgentRelayServer(groupServer.getIO(), groupServer)
+    const manager = new GroupAgentOutboundRelayManager(() => null)
+    const persist = vi.spyOn(manager, 'persist').mockResolvedValue()
+    try {
+      const connected = await manager.connect({
+        cloudOrigin: `http://127.0.0.1:${port}`, targetOrigin: 'http://127.0.0.1:8648',
+        pairingTicket: created.pairingTicket, agent,
+      })
+      expect(connected.roomId).toBe('room-approved')
+      expect(persist).toHaveBeenCalledWith(expect.objectContaining({ agent }))
+      expect(relayStore.getGroupAgentPairingRequest(created.request.id)?.status).toBe('consumed')
+      const updated = await manager.updateConnection(connected.connectorId, { ...agent, description: 'Updated remotely' })
+      expect(updated.agent.description).toBe('Updated remotely')
+      expect(storage.getRoomAgents('room-approved')[0].description).toBe('Updated remotely')
+    } finally {
+      manager.shutdown()
+      relayServer.shutdown()
+    }
+  })
+
+  it('identifies whether missing Agent data came from the connection request or relay confirmation', async () => {
+    const { normalizeRemoteGroupAgentDescriptor } = await import('../../packages/server/src/modules/studio/services/group-chat/agent-relay-store')
+    for (const value of [undefined, null, 'hermes', []]) {
+      expect(() => normalizeRemoteGroupAgentDescriptor(value, 'connection request'))
+        .toThrow('Invalid remote Agent in connection request')
+      expect(() => normalizeRemoteGroupAgentDescriptor(value, 'relay confirmation'))
+        .toThrow('Invalid remote Agent in relay confirmation')
+    }
+  })
+
   it('releases a pairing claim after an origin mismatch and accepts the intended target once', async () => {
-    const relayStore = await import('../../packages/server/src/services/hermes/group-chat/agent-relay-store')
+    const relayStore = await import('../../packages/server/src/modules/studio/services/group-chat/agent-relay-store')
     const storage = groupServer.getStorage()
     const relayWorkspace = mkdtempSync(join(tmpdir(), 'group-chat-relay-diff-'))
     temporaryDirectories.push(relayWorkspace)
@@ -528,14 +655,18 @@ describe('group chat baseline behavior', () => {
       allowRemoteWorkspaceAccess: true,
     })
     storage.addRoomMember('room-relay', 'guest-relay', 'Relay Guest', '')
+    storage.addRoomMember('room-relay', 'auth:7', 'Relay Observer', '')
     const created = relayStore.createGroupAgentPairingRequest({
       roomId: 'room-relay',
       ownerMemberId: 'guest-relay',
       ownerName: 'Relay Guest',
       targetOrigin: 'http://127.0.0.1:8648',
       agent: relayStore.normalizeRemoteGroupAgentDescriptor({
-        agent: 'hermes',
+        agent: 'pi',
         profile: 'default',
+        provider: 'openai',
+        model: 'pi-relay-model',
+        apiMode: 'codex_responses',
         name: 'Remote Relay Agent',
       }),
     })
@@ -562,7 +693,7 @@ describe('group chat baseline behavior', () => {
       transports: ['websocket'],
       reconnection: false,
       auth: {
-        protocolVersion: 1,
+        protocolVersion: 2,
         pairingTicket: created.pairingTicket,
         targetOrigin: 'http://127.0.0.1:8748',
       },
@@ -583,7 +714,7 @@ describe('group chat baseline behavior', () => {
       transports: ['websocket'],
       reconnection: false,
       auth: {
-        protocolVersion: 1,
+        protocolVersion: 2,
         pairingTicket: created.pairingTicket,
         targetOrigin: 'http://127.0.0.1:8648',
       },
@@ -597,11 +728,16 @@ describe('group chat baseline behavior', () => {
     intendedTarget.connect()
     const readyPayload = await ready
     expect(readyPayload).toMatchObject({
-      protocolVersion: 1,
+      protocolVersion: 2,
       roomId: 'room-relay',
       roomName: 'Relay Room',
       inviteCode: 'RELAY1',
-      agent: { name: 'Remote Relay Agent' },
+      agent: {
+        agent: 'pi',
+        model: 'pi-relay-model',
+        apiMode: 'codex_responses',
+        name: 'Remote Relay Agent',
+      },
     })
     expect(relayStore.getGroupAgentPairingRequestForRequester(
       created.request.id,
@@ -609,6 +745,8 @@ describe('group chat baseline behavior', () => {
     )?.status).toBe('consumed')
     expect(storage.getRoomAgents('room-relay')).toEqual([
       expect.objectContaining({
+        agent: 'pi',
+        model: 'pi-relay-model',
         name: 'Remote Relay Agent',
         executorType: 'remote',
         remoteOrigin: 'http://127.0.0.1:8648',
@@ -723,6 +861,43 @@ describe('group chat baseline behavior', () => {
       ],
     })
 
+    const { OutboundRelayEventSink, supportsAgentEventBatching } = await import('../../packages/server/src/modules/studio/services/group-chat/agent-relay-event-sink')
+    const streamStart = vi.spyOn(AgentClient.prototype, 'emitMessageStreamStart').mockImplementation(() => {})
+    const streamDelta = vi.spyOn(AgentClient.prototype, 'emitMessageStreamDelta').mockImplementation(() => {})
+    const reasoningDelta = vi.spyOn(AgentClient.prototype, 'emitMessageReasoningDelta').mockImplementation(() => {})
+    const streamEnd = vi.spyOn(AgentClient.prototype, 'emitMessageStreamEnd').mockImplementation(() => {})
+    const batchRunRequested = once<any>(intendedTarget as any, 'run.request', 2_000)
+    const batchReply = executor.replyToMention('room-relay', {
+      messageId: 'batch-source', content: 'burst output', senderName: 'Relay Guest',
+      senderId: 'guest-relay', timestamp: Date.now(), role: 'user',
+    })
+    const batchRun = await batchRunRequested
+    intendedTarget.emit('run.accepted', { runId: batchRun.runId })
+    expect(supportsAgentEventBatching(readyPayload, false)).toBe(true)
+    const sink = new OutboundRelayEventSink(intendedTarget, data => data)
+    sink.setBatching(true)
+    sink.begin(batchRun.runId)
+    sink.emit('message_stream_start', { id: 'batch-message' })
+    for (let i = 0; i < 200; i++) {
+      sink.emit('message_reasoning_delta', { id: 'batch-message', delta: '思考' })
+      sink.emit('message_stream_delta', { id: 'batch-message', delta: String(i) })
+    }
+    await sink.sendMessage('room-relay', 'complete batch answer', 'batch-message', { role: 'assistant' })
+    sink.emit('message_stream_end', { id: 'batch-message' })
+    await sink.drain()
+    intendedTarget.emit('run.completed', { runId: batchRun.runId })
+    await batchReply
+    sink.end(batchRun.runId)
+    const mappedMessageId = streamStart.mock.calls[0][1]
+    expect(reasoningDelta).toHaveBeenCalledTimes(200)
+    expect(streamDelta.mock.calls.map(call => call[2])).toEqual(Array.from({ length: 200 }, (_, i) => String(i)))
+    expect(streamDelta.mock.calls.every(call => call[1] === mappedMessageId)).toBe(true)
+    expect(proxySendMessage).toHaveBeenCalledWith('room-relay', 'complete batch answer', mappedMessageId, expect.objectContaining({ role: 'assistant' }), undefined)
+    expect(streamEnd).toHaveBeenCalledWith('room-relay', mappedMessageId, undefined)
+    for (const events of [[], Array.from({ length: 65 }, () => ({ runId: 'invalid', seq: 1 })), [{ runId: 'invalid', seq: 1, data: { delta: 'x'.repeat(16 * 1024) } }]]) {
+      await expect(emitAck<any>(intendedTarget as any, 'agent.events', { events })).resolves.toEqual({ error: 'Invalid remote Agent event batch' })
+    }
+
     const interactionRunRequested = once<any>(intendedTarget as any, 'run.request', 2_000)
     const interactionReply = executor.replyToMention('room-relay', {
       messageId: 'interaction-source-message',
@@ -817,6 +992,31 @@ describe('group chat baseline behavior', () => {
       error: 'Name is already in use in this room',
     })
 
+    ;(groupServer.agentClients as any)._pausedRooms.add('room-relay')
+    const queuedReply = groupServer.agentClients.processMentions('room-relay', {
+      messageId: 'queued-config-fence',
+      content: '@Remote Relay Agent queued',
+      senderName: 'Relay Guest',
+      senderId: 'guest-relay',
+      timestamp: Date.now(),
+      role: 'user',
+      mentions: [{ type: 'agent', participantId: executor.agentId }],
+    })
+    const queuedUpdate = await emitAck<any>(intendedTarget as any, 'agent.config.update', {
+      agent: 'codex', profile: 'default', provider: 'openai', model: 'should-not-apply',
+      apiMode: 'codex_responses', reasoningEffort: 'high', name: 'Queued Mutation', description: '', avatar: '',
+    })
+    expect(queuedUpdate).toMatchObject({ code: 'GROUP_AGENT_BUSY' })
+    const queuedRunRequested = once<any>(intendedTarget as any, 'run.request', 2_000)
+    ;(groupServer.agentClients as any)._pausedRooms.delete('room-relay')
+    const drainQueued = (groupServer.agentClients as any)._drainRoomQueue('room-relay')
+    const queuedRun = await queuedRunRequested
+    expect(queuedRun.message).toMatchObject({ messageId: 'queued-config-fence' })
+    intendedTarget.emit('run.accepted', { runId: queuedRun.runId })
+    intendedTarget.emit('run.completed', { runId: queuedRun.runId })
+    await drainQueued
+    await queuedReply
+
     const updated = await emitAck<any>(intendedTarget as any, 'agent.config.update', {
       agent: 'codex',
       profile: 'default',
@@ -842,6 +1042,11 @@ describe('group chat baseline behavior', () => {
       name: 'Updated Relay Agent',
       ownerMemberId: 'guest-relay',
     })
+    expect(groupServer.agentClients.getAgent('room-relay', readyPayload.agent.agentId)).toMatchObject({
+      agent: 'codex',
+      model: 'gpt-updated',
+      name: 'Updated Relay Agent',
+    })
 
     const allRunRequested = once<any>(intendedTarget as any, 'run.request', 2_000)
     const processAll = groupServer.agentClients.processMentions('room-relay', {
@@ -861,7 +1066,83 @@ describe('group chat baseline behavior', () => {
     intendedTarget.emit('run.completed', { runId: allRun.runId })
     await processAll
 
+    const failedRunRequested = once<any>(intendedTarget as any, 'run.request', 2_000)
+    const failedReply = executor.replyToMention('room-relay', {
+      messageId: 'known-failure-message',
+      content: '@Updated Relay Agent fail with a terminal result',
+      senderName: 'Relay Guest',
+      senderId: 'guest-relay',
+      timestamp: Date.now(),
+      role: 'user',
+    })
+    const failedRun = await failedRunRequested
+    intendedTarget.emit('run.accepted', { runId: failedRun.runId })
+    intendedTarget.emit('run.failed', { runId: failedRun.runId, error: 'Known remote failure' })
+    const failedError = await failedReply.then(
+      () => null,
+      error => error as Error & { code?: string; outcomeUnknown?: boolean },
+    )
+    expect(failedError).toMatchObject({ code: 'GROUP_AGENT_REMOTE_RUN_FAILED' })
+    expect(failedError?.outcomeUnknown).not.toBe(true)
+
+    const uncertainRunRequested = once<any>(intendedTarget as any, 'run.request', 2_000)
+    const responseRunId = 'remote-response-disconnect'
+    vi.spyOn(AgentClient.prototype, 'emitContextStatus').mockImplementation((roomId, status, extra) => {
+      ;(groupServer as any).updateRoomAgentActivity(
+        roomId,
+        'Updated Relay Agent',
+        status,
+        typeof extra?.runId === 'string' ? extra.runId : '',
+      )
+    })
+    const uncertainReply = executor.replyToMention('room-relay', {
+      messageId: 'transport-loss-message',
+      content: '@Updated Relay Agent keep running across a transport loss',
+      senderName: 'Relay Guest',
+      senderId: 'guest-relay',
+      timestamp: Date.now(),
+      role: 'user',
+    }, { summary: '', history: [] }, (status, extra) => {
+      ;(groupServer as any).updateRoomAgentActivity(
+        'room-relay',
+        'Updated Relay Agent',
+        status,
+        typeof extra?.runId === 'string' ? extra.runId : '',
+      )
+    })
+    const uncertainRun = await uncertainRunRequested
+    intendedTarget.emit('run.accepted', { runId: uncertainRun.runId })
+    await expect(emitAck<any>(intendedTarget as any, 'agent.event', {
+      runId: uncertainRun.runId,
+      seq: 1,
+      event: 'context_status',
+      data: {
+        status: 'replying',
+        runId: responseRunId,
+      },
+    })).resolves.toEqual({ ok: true })
+    const loadActivities = () => {
+      const ack = vi.fn()
+      ;(groupServer as any).handleLoadRoomAgentActivities(
+        { id: 'observer-socket', data: { authUser: { id: 7 } } },
+        {},
+        ack,
+      )
+      return ack.mock.calls[0]?.[0]
+    }
+    expect(loadActivities()).toEqual({
+      activities: [expect.objectContaining({
+        roomId: 'room-relay',
+        runId: responseRunId,
+        status: 'replying',
+      })],
+    })
     intendedTarget.disconnect()
+    await expect(uncertainReply).rejects.toMatchObject({
+      code: 'GROUP_AGENT_OFFLINE',
+      outcomeUnknown: true,
+    })
+    expect(loadActivities()).toEqual({ activities: [] })
     await vi.waitFor(() => {
       expect(storage.getMentionableRoomAgents('room-relay')).toEqual([])
     })
@@ -878,7 +1159,7 @@ describe('group chat baseline behavior', () => {
       transports: ['websocket'],
       reconnection: false,
       auth: {
-        protocolVersion: 1,
+        protocolVersion: 2,
         connectorId: readyPayload.connectorId,
         credential: readyPayload.credential,
         targetOrigin: 'http://127.0.0.1:8648',

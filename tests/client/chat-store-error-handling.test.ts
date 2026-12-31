@@ -8,6 +8,7 @@ const chatApi = vi.hoisted(() => ({
   registerSessionHandlers: vi.fn(),
   globalPendingHandler: undefined as undefined | ((event: any) => void),
   unregisterSessionHandlers: vi.fn(),
+  respondClarify: vi.fn(),
 }))
 
 const completionSoundMock = vi.hoisted(() => ({
@@ -15,14 +16,14 @@ const completionSoundMock = vi.hoisted(() => ({
   playCompletionSound: vi.fn(),
 }))
 
-vi.mock('@/api/hermes/chat', () => ({
+vi.mock('@/api/studio/chat', () => ({
   startRunViaSocket: chatApi.startRunViaSocket,
   resumeSession: chatApi.resumeSession,
   registerSessionHandlers: chatApi.registerSessionHandlers,
   unregisterSessionHandlers: chatApi.unregisterSessionHandlers,
   getChatRunSocket: vi.fn(() => ({ emit: vi.fn() })),
   respondToolApproval: vi.fn(),
-  respondClarify: vi.fn(),
+  respondClarify: chatApi.respondClarify,
   onPeerUserMessage: vi.fn((handler: (event: any) => void) => { chatApi.globalPendingHandler = handler; return vi.fn() }),
   onApprovalRequested: vi.fn(() => vi.fn()),
   onApprovalResolved: vi.fn(() => vi.fn()),
@@ -31,6 +32,7 @@ vi.mock('@/api/hermes/chat', () => ({
   onSessionCommand: vi.fn(() => vi.fn()),
   onSessionTitleUpdated: vi.fn(() => vi.fn()),
   onSessionWorkspaceUpdated: vi.fn(() => vi.fn()),
+  onSessionSettingsUpdated: vi.fn(() => vi.fn()),
 }))
 
 vi.mock('@/api/client', () => ({
@@ -38,7 +40,7 @@ vi.mock('@/api/client', () => ({
   hasApiKey: () => false,
 }))
 
-vi.mock('@/api/hermes/sessions', () => ({
+vi.mock('@/api/studio/sessions', () => ({
   archiveSession: vi.fn(),
   deleteSession: vi.fn(),
   fetchSession: vi.fn(),
@@ -48,7 +50,7 @@ vi.mock('@/api/hermes/sessions', () => ({
   setSessionModel: vi.fn(),
 }))
 
-vi.mock('@/api/hermes/download', () => ({
+vi.mock('@/api/studio/download', () => ({
   getDownloadUrl: (_path: string, name: string) => `/download/${name}`,
 }))
 
@@ -154,6 +156,92 @@ describe('chat store error handling - #1644', () => {
     expect(store.activePendingApproval).toBeNull()
   })
 
+  it('anchors approval and clarification countdowns to server-provided remaining time', () => {
+    const store = useChatStore()
+    store.sessions = [makeSession('session-b')]
+    const now = performance.now()
+
+    chatApi.globalPendingHandler?.({
+      event: 'approval.requested', session_id: 'session-b', approval_id: 'approval-b',
+      choices: ['once', 'deny'], timeout_ms: 300_000, remaining_timeout_ms: 42_000,
+    })
+    chatApi.globalPendingHandler?.({
+      event: 'clarify.requested', session_id: 'session-b', clarify_id: 'clarify-b',
+      question: 'Continue?', timeout_ms: 300_000, remaining_timeout_ms: 17_000,
+    })
+
+    expect(store.pendingApprovals.get('session-b')!.countdownDeadline - now).toBeGreaterThanOrEqual(41_900)
+    expect(store.pendingApprovals.get('session-b')!.countdownDeadline - now).toBeLessThanOrEqual(42_100)
+    expect(store.pendingClarifies.get('session-b')!.countdownDeadline - now).toBeGreaterThanOrEqual(16_900)
+    expect(store.pendingClarifies.get('session-b')!.countdownDeadline - now).toBeLessThanOrEqual(17_100)
+  })
+
+  it('normalizes batch clarifications and forwards structured answers', () => {
+    const store = useChatStore()
+    store.sessions = [makeSession('session-b')]
+    const questions = [
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choices_offered: ['Male', 'Female'],
+        multi_select: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choices_offered: null,
+        multi_select: false,
+      },
+    ]
+
+    chatApi.globalPendingHandler?.({
+      event: 'clarify.requested',
+      session_id: 'session-b',
+      clarify_id: 'clarify-batch',
+      question: 'Gender? (+1)',
+      choices: null,
+      questions,
+      timeout_ms: 300_000,
+    })
+
+    const pending = store.pendingClarifies.get('session-b')!
+    expect(pending).toMatchObject({
+      clarifyId: 'clarify-batch',
+      question: 'Gender?',
+      choices: ['Male (Recommended)', 'Female'],
+      batch: true,
+    })
+    expect(pending.questions).toEqual([
+      {
+        qid: 'q0',
+        question: 'Gender?',
+        choices: ['Male (Recommended)', 'Female'],
+        choicesOffered: ['Male', 'Female'],
+        multiSelect: false,
+      },
+      {
+        qid: 'q1',
+        question: 'Birthday?',
+        choices: null,
+        choicesOffered: null,
+        multiSelect: false,
+      },
+    ])
+
+    expect(store.respondToClarifyFor('session-b', 'clarify-batch', {
+      answers: { q0: 'Male (Recommended)', q1: '1990-05-01' },
+      outcome: 'submitted',
+    })).toBe('submitted')
+    expect(chatApi.respondClarify).toHaveBeenCalledWith(
+      'session-b',
+      'clarify-batch',
+      { answers: { q0: 'Male (Recommended)', q1: '1990-05-01' }, outcome: 'submitted' },
+      'chat-run',
+    )
+  })
+
   it('keeps a pending approval when the authoritative response is unresolved', () => {
     const store = useChatStore()
     store.sessions = [makeSession('session-a'), makeSession('session-b')]
@@ -166,6 +254,64 @@ describe('chat store error handling - #1644', () => {
     })
 
     expect(store.pendingApprovals.get('session-b')).toMatchObject({ approvalId: 'approval-b' })
+  })
+
+  it('waits for the server to decide whether old approval and clarification prompts expired', () => {
+    const store = useChatStore()
+    const expired = vi.fn()
+    window.addEventListener('hermes:pending-interaction-expired', expired)
+    store.sessions = [makeSession('session-b')]
+    chatApi.globalPendingHandler?.({
+      event: 'approval.requested', session_id: 'session-b', approval_id: 'approval-b', choices: ['once', 'deny'], timeout_ms: 1,
+    })
+    chatApi.globalPendingHandler?.({
+      event: 'clarify.requested', session_id: 'session-b', clarify_id: 'clarify-b', question: 'Continue?', timeout_ms: 1,
+    })
+    store.pendingApprovals.get('session-b')!.requestedAt = Date.now() - 10
+    store.pendingClarifies.get('session-b')!.requestedAt = Date.now() - 10
+
+    expect(store.respondApprovalFor('session-b', 'approval-b', 'once')).toBe('submitted')
+    expect(store.respondToClarifyFor('session-b', 'clarify-b', 'Continue')).toBe('submitted')
+    expect(store.pendingApprovals.has('session-b')).toBe(true)
+    expect(store.pendingClarifies.has('session-b')).toBe(true)
+    expect(expired).not.toHaveBeenCalled()
+
+    chatApi.globalPendingHandler?.({
+      event: 'approval.resolved', session_id: 'session-b', approval_id: 'approval-b', resolved: false,
+      stale: true, error: 'Approval is no longer pending.',
+    })
+    chatApi.globalPendingHandler?.({
+      event: 'clarify.resolved', session_id: 'session-b', clarify_id: 'clarify-b', resolved: false,
+      stale: true, error: 'Clarification is no longer pending.',
+    })
+
+    expect(store.pendingApprovals.has('session-b')).toBe(false)
+    expect(store.pendingClarifies.has('session-b')).toBe(false)
+    expect(expired).toHaveBeenCalledTimes(2)
+    window.removeEventListener('hermes:pending-interaction-expired', expired)
+  })
+
+  it('reports a server-confirmed stale response after optimistic local removal', () => {
+    const store = useChatStore()
+    const session = makeSession('session-b')
+    const expired = vi.fn()
+    window.addEventListener('hermes:pending-interaction-expired', expired)
+    store.sessions = [session]
+    store.activeSessionId = session.id
+    store.activeSession = session
+    chatApi.globalPendingHandler?.({
+      event: 'approval.requested', session_id: session.id, approval_id: 'approval-b', choices: ['once', 'deny'], timeout_ms: 300_000,
+    })
+
+    expect(store.respondApproval('once')).toBe('submitted')
+    expect(store.pendingApprovals.has(session.id)).toBe(false)
+    chatApi.globalPendingHandler?.({
+      event: 'approval.resolved', session_id: session.id, approval_id: 'approval-b', resolved: false,
+      stale: true, error: 'Approval is no longer pending.',
+    })
+
+    expect(expired).toHaveBeenCalledOnce()
+    window.removeEventListener('hermes:pending-interaction-expired', expired)
   })
 
   it('preserves assistant content when run.failed fires during streaming with substantial content', async () => {

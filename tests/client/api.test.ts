@@ -7,16 +7,16 @@ vi.stubGlobal('fetch', mockFetch)
 // vi.mock is hoisted, so mockReplace must be inside the factory
 vi.mock('@/router', () => ({
   default: {
-    currentRoute: { value: { name: 'hermes.chat' } },
+    currentRoute: { value: { name: 'hermes.chat', query: {} as Record<string, string> } },
     replace: vi.fn(),
   },
 }))
 
 import { getApiKey, setApiKey, clearApiKey, hasApiKey, getStoredUserRole, isStoredSuperAdmin, request } from '../../packages/client/src/api/client'
-import { downloadFile, getDownloadUrl } from '../../packages/client/src/api/hermes/download'
-import { uploadFiles } from '../../packages/client/src/api/hermes/files'
+import { downloadFile, getDownloadUrl } from '../../packages/client/src/api/studio/download'
+import { uploadFiles } from '../../packages/client/src/api/studio/files'
 import { importSkill } from '../../packages/client/src/api/hermes/skills'
-import { archiveSession, batchDeleteSessions, exportSession, fetchHermesSessionGroups, fetchHermesSessionPage, importHermesSession, unarchiveSession } from '../../packages/client/src/api/hermes/sessions'
+import { archiveSession, batchDeleteSessions, exportSession, fetchHermesSessionGroups, fetchHermesSessionPage, importHermesSession, unarchiveSession } from '../../packages/client/src/api/studio/sessions'
 import router from '@/router'
 
 function fakeJwt(payload: Record<string, unknown>) {
@@ -29,6 +29,30 @@ describe('API Client', () => {
   beforeEach(() => {
     localStorage.clear()
     vi.clearAllMocks()
+    Object.assign(router.currentRoute.value, { name: 'hermes.chat', query: {} })
+  })
+
+  it('uses the Models page Profile for settings requests without changing global Profile or other requests', async () => {
+    localStorage.setItem('hermes_active_profile_name', 'default')
+    Object.assign(router.currentRoute.value, { name: 'hermes.models', query: { modelProfile: 'research' } })
+    mockFetch.mockImplementation(async () => ({ ok: true, json: async () => ({ success: true }) }))
+    for (const path of ['/api/hermes/config/providers', '/api/hermes/config/moa', '/api/hermes/auth/copilot/start', '/api/studio/tts/settings/openai']) {
+      await request(path, { method: 'PUT', body: '{}' })
+      expect(mockFetch.mock.calls.at(-1)?.[1].headers['X-Hermes-Profile']).toBe('research')
+    }
+    await request('/api/studio/chat-run/runs', { method: 'POST', body: '{}' })
+    expect(mockFetch.mock.calls.at(-1)?.[1].headers['X-Hermes-Profile']).toBe('default')
+    Object.assign(router.currentRoute.value, { name: 'hermes.chat', query: {} })
+    await request('/api/hermes/config/moa')
+    expect(mockFetch.mock.calls.at(-1)?.[1].headers['X-Hermes-Profile']).toBe('default')
+    expect(localStorage.getItem('hermes_active_profile_name')).toBe('default')
+  })
+
+  it('preserves an explicit request Profile on the Models page', async () => {
+    Object.assign(router.currentRoute.value, { name: 'hermes.models', query: { modelProfile: 'research' } })
+    mockFetch.mockResolvedValue({ ok: true, json: async () => ({}) })
+    await request('/api/hermes/config/moa', { headers: { 'X-Hermes-Profile': 'original' } })
+    expect(mockFetch.mock.calls.at(-1)?.[1].headers['X-Hermes-Profile']).toBe('original')
   })
 
   describe('token management', () => {
@@ -70,7 +94,7 @@ describe('API Client', () => {
       setApiKey('secret-key')
       mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => ({ data: 1 }) })
 
-      await request('/api/hermes/sessions')
+      await request('/api/studio/sessions')
 
       expect(mockFetch).toHaveBeenCalledOnce()
       const [, options] = mockFetch.mock.calls[0]
@@ -81,7 +105,7 @@ describe('API Client', () => {
       localStorage.setItem('hermes_active_profile_name', 'default')
       mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => ({ data: 1 }) })
 
-      await request('/api/hermes/sessions/session-1')
+      await request('/api/studio/sessions/session-1')
 
       const [, options] = mockFetch.mock.calls[0]
       expect(options.headers['X-Hermes-Profile']).toBe('default')
@@ -91,16 +115,20 @@ describe('API Client', () => {
       localStorage.setItem('hermes_active_profile_name', 'research')
       mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => ({ data: 1 }) })
 
-      await request('/api/hermes/sessions')
-
-      const [, options] = mockFetch.mock.calls[0]
-      expect(options.headers['X-Hermes-Profile']).toBeUndefined()
+      for (const path of [
+        '/api/studio/sessions',
+        '/api/studio/session-categories',
+        '/api/studio/session-categories/1',
+      ]) {
+        await request(path)
+        expect(mockFetch.mock.calls.at(-1)?.[1].headers['X-Hermes-Profile']).toBeUndefined()
+      }
     })
 
     it('does not add Authorization header when no token', async () => {
       mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => ({ data: 1 }) })
 
-      await request('/api/hermes/sessions')
+      await request('/api/studio/sessions')
 
       const [, options] = mockFetch.mock.calls[0]
       expect(options.headers.Authorization).toBeUndefined()
@@ -111,7 +139,7 @@ describe('API Client', () => {
       localStorage.setItem('hermes_active_profile_name', 'research')
       mockFetch.mockResolvedValue({ ok: false, status: 401 })
 
-      await expect(request('/api/hermes/sessions')).rejects.toThrow('Unauthorized')
+      await expect(request('/api/studio/sessions')).rejects.toThrow('Unauthorized')
       expect(hasApiKey()).toBe(false)
       expect(localStorage.getItem('hermes_active_profile_name')).toBeNull()
       expect(router.replace).toHaveBeenCalledWith({ name: 'login' })
@@ -164,7 +192,7 @@ describe('API Client', () => {
         text: () => Promise.resolve('Internal Server Error'),
       })
 
-      await expect(request('/api/hermes/sessions')).rejects.toThrow('API Error 500: Internal Server Error')
+      await expect(request('/api/studio/sessions')).rejects.toThrow('API Error 500: Internal Server Error')
     })
 
     it('extracts nested JSON error messages instead of stringifying objects', async () => {
@@ -182,11 +210,29 @@ describe('API Client', () => {
       await expect(request('/api/coding-agents/runs/session-1/input')).rejects.toThrow('API Error 500: spawn claude ENOENT')
     })
 
+    it('preserves application error status and code for localized handling', async () => {
+      mockFetch.mockResolvedValue({
+        ok: false,
+        status: 409,
+        statusText: 'Conflict',
+        text: () => Promise.resolve(JSON.stringify({
+          code: 'GROUP_AGENT_PRESET_NAME_CONFLICT',
+          error: 'Agent preset already exists',
+        })),
+      })
+
+      await expect(request('/api/studio/group-chat/agent-presets')).rejects.toMatchObject({
+        status: 409,
+        code: 'GROUP_AGENT_PRESET_NAME_CONFLICT',
+        message: 'API Error 409: Agent preset already exists',
+      })
+    })
+
     it('returns parsed JSON on success', async () => {
       const data = { sessions: [{ id: '1' }] }
       mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(data) })
 
-      const result = await request('/api/hermes/sessions')
+      const result = await request('/api/studio/sessions')
       expect(result).toEqual(data)
     })
   })
@@ -198,7 +244,7 @@ describe('API Client', () => {
 
       const url = new URL(getDownloadUrl('/tmp/report.txt', 'report.txt'), 'http://localhost')
 
-      expect(url.pathname).toBe('/api/hermes/download')
+      expect(url.pathname).toBe('/api/studio/files/download')
       expect(url.searchParams.get('path')).toBe('/tmp/report.txt')
       expect(url.searchParams.get('name')).toBe('report.txt')
       expect(url.searchParams.get('profile')).toBe('research')
@@ -220,7 +266,7 @@ describe('API Client', () => {
     it('handles raw percent signs in download paths and filenames', () => {
       const url = new URL(getDownloadUrl('/tmp/100% ready.txt', '100% ready.txt'), 'http://localhost')
 
-      expect(url.pathname).toBe('/api/hermes/download')
+      expect(url.pathname).toBe('/api/studio/files/download')
       expect(url.searchParams.get('path')).toBe('/tmp/100% ready.txt')
       expect(url.searchParams.get('name')).toBe('100% ready.txt')
     })
@@ -228,7 +274,7 @@ describe('API Client', () => {
     it('uses the target basename when a supplied download label has no extension', () => {
       const url = new URL(getDownloadUrl('/tmp/report.md', '下载报告'), 'http://localhost')
 
-      expect(url.pathname).toBe('/api/hermes/download')
+      expect(url.pathname).toBe('/api/studio/files/download')
       expect(url.searchParams.get('path')).toBe('/tmp/report.md')
       expect(url.searchParams.get('name')).toBe('report.md')
     })
@@ -324,7 +370,7 @@ describe('API Client', () => {
 
       expect(mockFetch).toHaveBeenCalledOnce()
       const [url, options] = mockFetch.mock.calls[0]
-      expect(url).toBe('/api/hermes/files/upload?path=notes')
+      expect(url).toBe('/api/studio/files/upload?path=notes')
       expect(options.method).toBe('POST')
       expect(options.headers.Authorization).toBe('Bearer secret-key')
       expect(options.headers['X-Hermes-Profile']).toBe('research')
@@ -343,7 +389,7 @@ describe('API Client', () => {
       await uploadFiles('notes', [new File(['hello'], 'hello.txt', { type: 'text/plain' })], 'reviewer')
 
       const [url, options] = mockFetch.mock.calls[0]
-      expect(url).toBe('/api/hermes/files/upload?path=notes&profile=reviewer')
+      expect(url).toBe('/api/studio/files/upload?path=notes&profile=reviewer')
       expect(options.headers.Authorization).toBe('Bearer secret-key')
       expect(options.headers['X-Hermes-Profile']).toBeUndefined()
     })
@@ -380,7 +426,7 @@ describe('API Client', () => {
       await fetchHermesSessionGroups(20, 'travel', ['pinned-1', 'route-1'])
 
       const [url] = mockFetch.mock.calls[0]
-      expect(url).toBe('/api/hermes/sessions/hermes/groups?limit=20&profile=travel&include=pinned-1&include=route-1')
+      expect(url).toBe('/api/studio/sessions/hermes/groups?limit=20&profile=travel&include=pinned-1&include=route-1')
     })
 
     it('requests the next page for one Hermes history source', async () => {
@@ -393,7 +439,7 @@ describe('API Client', () => {
       await fetchHermesSessionPage('cli', 20, 20, 'travel')
 
       const [url] = mockFetch.mock.calls[0]
-      expect(url).toBe('/api/hermes/sessions/hermes?source=cli&offset=20&limit=20&profile=travel')
+      expect(url).toBe('/api/studio/sessions/hermes?source=cli&offset=20&limit=20&profile=travel')
     })
 
     it('sends profile-qualified targets for batch deletes', async () => {
@@ -410,7 +456,7 @@ describe('API Client', () => {
       ])
 
       const [url, options] = mockFetch.mock.calls[0]
-      expect(url).toBe('/api/hermes/sessions/batch-delete')
+      expect(url).toBe('/api/studio/sessions/batch-delete')
       expect(options.method).toBe('POST')
       expect(options.headers['X-Hermes-Profile']).toBeUndefined()
       expect(JSON.parse(options.body)).toEqual({
@@ -432,7 +478,7 @@ describe('API Client', () => {
       await importHermesSession('cli-1', 'travel')
 
       const [url, options] = mockFetch.mock.calls[0]
-      expect(url).toBe('/api/hermes/sessions/hermes/cli-1/import?profile=travel')
+      expect(url).toBe('/api/studio/sessions/hermes/cli-1/import?profile=travel')
       expect(options.method).toBe('POST')
     })
 
@@ -447,7 +493,7 @@ describe('API Client', () => {
 
       const [url, options] = mockFetch.mock.calls[0]
       expect(ok).toBe(true)
-      expect(url).toBe('/api/hermes/sessions/session-1/archive')
+      expect(url).toBe('/api/studio/sessions/session-1/archive')
       expect(options.method).toBe('POST')
     })
 
@@ -462,7 +508,7 @@ describe('API Client', () => {
 
       const [url, options] = mockFetch.mock.calls[0]
       expect(ok).toBe(true)
-      expect(url).toBe('/api/hermes/sessions/session-1/unarchive')
+      expect(url).toBe('/api/studio/sessions/session-1/unarchive')
       expect(options.method).toBe('POST')
     })
   })

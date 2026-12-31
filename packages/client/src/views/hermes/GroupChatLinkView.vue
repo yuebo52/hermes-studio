@@ -25,7 +25,12 @@ import {
   updateLocalGroupAgent,
   type LocalGroupAgentConnection,
   type RemoteGroupAgentDescriptor,
-} from '@/api/hermes/group-chat-agent-link'
+} from '@/api/studio/group-chat-agent-link'
+import {
+  fetchAgentStatusSnapshot,
+  isAgentStatusAvailable,
+  type AgentStatusSnapshot,
+} from '@/api/agent-status'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -33,9 +38,11 @@ const appStore = useAppStore()
 const profilesStore = useProfilesStore()
 const profileAgents = ref<RemoteGroupAgentDescriptor[]>([])
 const connections = ref<LocalGroupAgentConnection[]>([])
+const agentStatusSnapshot = ref<AgentStatusSnapshot | null>(null)
 type GroupAgentType = RemoteGroupAgentDescriptor['agent']
 const selectedAgentType = ref<GroupAgentType>('hermes')
 const selectedProfile = ref('')
+const selectedAgentMode = ref<'scoped' | 'global'>('scoped')
 const selectedAgentProvider = ref('')
 const selectedAgentModel = ref('')
 const selectedAgentApiMode = ref<CodingAgentApiMode>('codex_responses')
@@ -90,12 +97,27 @@ const hasServerHandoff = computed(() => (
   && !!handoffRequestSecret.value
   && !!handoffPairingTicket.value
 ))
-const groupAgentTypeOptions = computed<Array<{ label: string; value: GroupAgentType }>>(() => [
+const groupAgentTypeDefinitions: Array<{ label: string; value: GroupAgentType }> = [
   { label: 'Hermes', value: 'hermes' },
-  { label: 'Claude Code', value: 'claude' },
+  { label: 'Ekko', value: 'ekko' },
+  { label: 'Claude', value: 'claude' },
   { label: 'Codex', value: 'codex' },
-  { label: 'Ekko Agent', value: 'ekko' },
-])
+  { label: 'Pi', value: 'pi' },
+  { label: 'Grok', value: 'grok' },
+  { label: 'OpenCode', value: 'opencode' },
+  { label: 'DeepSeek Harness', value: 'dsh' },
+]
+const groupAgentTypeOptions = computed(() => groupAgentTypeDefinitions.map((option) => {
+  const disabled = !isAgentStatusAvailable(agentStatusSnapshot.value, option.value)
+  return {
+    ...option,
+    disabled,
+    label: disabled ? `${option.label} · ${t('codingAgents.notInstalled')}` : option.label,
+  }
+}))
+const firstAvailableGroupAgentType = computed<GroupAgentType | null>(() =>
+  groupAgentTypeOptions.value.find(option => !option.disabled)?.value || null,
+)
 const profileOptions = computed(() => profileAgents.value.map(agent => ({
   label: agent.profile,
   value: agent.profile,
@@ -110,7 +132,13 @@ function getAgentModelGroups(profile: string) {
         ? 'ekko-agent'
         : selectedAgentType.value === 'claude'
           ? 'claude-code'
-          : 'codex'
+          : selectedAgentType.value === 'pi'
+            ? 'pi'
+            : selectedAgentType.value === 'grok'
+              ? 'grok'
+            : selectedAgentType.value === 'dsh' ? 'dsh' : selectedAgentType.value === 'opencode'
+              ? 'opencode'
+              : 'codex'
       return canScopedCodingAgentUseProvider(codingAgentId, group.provider)
     })
 }
@@ -157,18 +185,26 @@ const agentReasoningEffortOptions = computed(() => [
   { label: t('chat.reasoningEffort.options.xhigh'), value: 'xhigh' },
   { label: t('chat.reasoningEffort.options.max'), value: 'max' },
 ])
+const supportsGlobalAgentMode = computed(() => ['claude', 'codex', 'pi', 'grok', 'opencode', 'dsh'].includes(selectedAgentType.value))
+const usesGlobalAgentMode = computed(() => supportsGlobalAgentMode.value && selectedAgentMode.value === 'global')
+const agentModeOptions = computed(() => [
+  { label: t('codingAgents.launchModeGlobal'), value: 'global' },
+  { label: t('codingAgents.launchModeScoped'), value: 'scoped' },
+])
 const agentAvatarPreview = computed(() => (
   agentAvatar.value || defaultGroupAgentAvatar(selectedAgentType.value)
 ))
 const selectedAgent = computed<RemoteGroupAgentDescriptor | null>(() => {
-  if (!selectedProfile.value || !selectedAgentProvider.value || !selectedAgentModel.value) return null
+  if (!isAgentStatusAvailable(agentStatusSnapshot.value, selectedAgentType.value)) return null
+  if (!selectedProfile.value || (!usesGlobalAgentMode.value && (!selectedAgentProvider.value || !selectedAgentModel.value))) return null
   return {
     agent: selectedAgentType.value,
+    agentMode: usesGlobalAgentMode.value ? 'global' : 'scoped',
     profile: selectedProfile.value,
-    provider: selectedAgentProvider.value,
-    model: selectedAgentModel.value,
-    apiMode: selectedAgentType.value === 'hermes' ? '' : selectedAgentApiMode.value,
-    reasoningEffort: selectedAgentReasoningEffort.value,
+    provider: usesGlobalAgentMode.value ? '' : selectedAgentProvider.value,
+    model: usesGlobalAgentMode.value ? '' : selectedAgentModel.value,
+    apiMode: selectedAgentType.value === 'hermes' || usesGlobalAgentMode.value ? '' : selectedAgentApiMode.value,
+    reasoningEffort: usesGlobalAgentMode.value ? '' : selectedAgentReasoningEffort.value,
     name: agentName.value.trim() || selectedProfile.value,
     description: agentDescription.value.trim(),
     avatar: agentAvatar.value ? JSON.stringify(agentAvatar.value) : '',
@@ -243,11 +279,19 @@ function syncAgentModelSelection(profile: string): void {
   const defaults = getDefaultAgentModel(profile)
   selectedAgentProvider.value = defaults.provider
   selectedAgentModel.value = defaults.model
+  selectedAgentReasoningEffort.value = ''
   syncAgentApiMode()
 }
 
 function handleAgentTypeChange(agent: GroupAgentType): void {
+  if (!isAgentStatusAvailable(agentStatusSnapshot.value, agent)) {
+    const name = groupAgentTypeDefinitions.find(option => option.value === agent)?.label || agent
+    error.value = t('codingAgents.installRequired', { agent: name })
+    return
+  }
+  error.value = ''
   selectedAgentType.value = agent
+  if (!['claude', 'codex', 'pi', 'grok', 'opencode', 'dsh'].includes(agent)) selectedAgentMode.value = 'scoped'
   syncAgentModelSelection(selectedProfile.value)
 }
 
@@ -259,11 +303,18 @@ function handleAgentProfileChange(profile: string): void {
 function handleAgentProviderChange(provider: string): void {
   selectedAgentProvider.value = provider
   selectedAgentModel.value = agentModelOptions.value[0]?.value || ''
+  selectedAgentReasoningEffort.value = ''
   syncAgentApiMode()
+}
+
+function handleAgentModelChange(model: string): void {
+  selectedAgentModel.value = model
+  selectedAgentReasoningEffort.value = ''
 }
 
 function applyAgentConfiguration(agent: RemoteGroupAgentDescriptor): void {
   selectedAgentType.value = agent.agent
+  selectedAgentMode.value = agent.agentMode === 'global' ? 'global' : 'scoped'
   selectedProfile.value = agent.profile
   selectedAgentProvider.value = agent.provider
   selectedAgentModel.value = agent.model
@@ -432,14 +483,14 @@ function decodePairingCode(value: string): {
   agent: RemoteGroupAgentDescriptor
 } {
   const trimmed = value.trim()
-  if (!trimmed.startsWith('HGC1.') || trimmed.length > 2_100_000) {
+  if (!trimmed.startsWith('HGC2.') || trimmed.length > 2_100_000) {
     throw new Error(t('groupChat.agentLinkInvalidPairingCode'))
   }
   const encoded = trimmed.slice(5).replace(/-/g, '+').replace(/_/g, '/')
   const padded = encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=')
   const bytes = Uint8Array.from(atob(padded), char => char.charCodeAt(0))
   const parsed = JSON.parse(new TextDecoder().decode(bytes))
-  if (parsed?.protocolVersion !== 1 || !parsed?.cloudOrigin || !parsed?.pairingTicket || !parsed?.agent) {
+  if (parsed?.protocolVersion !== 2 || !parsed?.cloudOrigin || !parsed?.pairingTicket || !parsed?.agent) {
     throw new Error(t('groupChat.agentLinkInvalidPairingCode'))
   }
   return parsed
@@ -458,6 +509,7 @@ function sameAgentDescriptor(left: unknown, right: RemoteGroupAgentDescriptor): 
   const candidate = left as Record<string, unknown>
   return (
     candidate.agent === right.agent
+    && (candidate.agentMode === 'global' ? 'global' : 'scoped') === right.agentMode
     && candidate.profile === right.profile
     && candidate.provider === right.provider
     && candidate.model === right.model
@@ -511,14 +563,16 @@ onMounted(async () => {
   window.addEventListener('message', handleParentMessage)
   scheduleParentHandshake()
   try {
-    const [localAgents, localConnections] = await Promise.all([
+    const [localAgents, localConnections, , , agentStatus] = await Promise.all([
       listLocalGroupAgents(),
       listLocalGroupAgentConnections(),
       profilesStore.fetchProfiles(),
       appStore.loadModels(),
+      fetchAgentStatusSnapshot(),
     ])
     profileAgents.value = localAgents.agents
     connections.value = localConnections.connections
+    agentStatusSnapshot.value = agentStatus
     if (editingMode.value) {
       const connection = editingConnection.value
       if (!connection) {
@@ -527,6 +581,7 @@ onMounted(async () => {
         applyAgentConfiguration(connection.agent)
       }
     } else {
+      selectedAgentType.value = firstAvailableGroupAgentType.value || 'hermes'
       selectedProfile.value =
         profilesStore.activeProfileName
         || profilesStore.profiles.find(profile => profile.active)?.name
@@ -622,7 +677,15 @@ onUnmounted(() => {
               @update:value="handleAgentProfileChange"
             />
           </div>
-          <div class="field">
+          <div v-if="supportsGlobalAgentMode" class="field">
+            <label>{{ t('codingAgents.launchModeScope') }}</label>
+            <NSelect
+              v-model:value="selectedAgentMode"
+              :options="agentModeOptions"
+              :disabled="waitingForApproval"
+            />
+          </div>
+          <div v-if="!usesGlobalAgentMode" class="field">
             <label>{{ t('models.provider') }}</label>
             <NSelect
               :value="selectedAgentProvider"
@@ -633,17 +696,18 @@ onUnmounted(() => {
               @update:value="handleAgentProviderChange"
             />
           </div>
-          <div class="field">
+          <div v-if="!usesGlobalAgentMode" class="field">
             <label>{{ t('models.models') }}</label>
             <NSelect
-              v-model:value="selectedAgentModel"
+              :value="selectedAgentModel"
               :options="agentModelOptions"
               :placeholder="t('models.selectModel')"
               :disabled="waitingForApproval || !selectedAgentProvider"
               filterable
+              @update:value="handleAgentModelChange"
             />
           </div>
-          <div v-if="selectedAgentType !== 'hermes'" class="field">
+          <div v-if="selectedAgentType !== 'hermes' && !usesGlobalAgentMode" class="field">
             <label>{{ t('codingAgents.protocolScope') }}</label>
             <NSelect
               v-model:value="selectedAgentApiMode"
@@ -651,7 +715,7 @@ onUnmounted(() => {
               :disabled="waitingForApproval"
             />
           </div>
-          <div class="field">
+          <div v-if="!usesGlobalAgentMode" class="field">
             <label>{{ t('chat.reasoningEffort.tooltip') }}</label>
             <NSelect
               v-model:value="selectedAgentReasoningEffort"
@@ -707,7 +771,10 @@ onUnmounted(() => {
             <div v-if="manualPairingAgent" class="manual-agent-preview">
               <strong>{{ manualPairingAgent.name }}</strong>
               <span>{{ manualPairingAgent.profile }}</span>
-              <span>{{ manualPairingAgent.provider }} / {{ manualPairingAgent.model }}</span>
+              <span v-if="manualPairingAgent.agentMode === 'global'">
+                {{ t('codingAgents.launchModeGlobal') }}
+              </span>
+              <span v-else>{{ manualPairingAgent.provider }} / {{ manualPairingAgent.model }}</span>
             </div>
             <NButton
               secondary

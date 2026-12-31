@@ -1,6 +1,6 @@
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createAppImagePreview } from '../../packages/server/src/services/hermes/app-image-preview'
+import { createAppImagePreview } from '../../packages/server/src/modules/studio/services/files/app-image-preview'
 
 afterEach(() => {
   vi.doUnmock('sharp')
@@ -21,6 +21,21 @@ describe('createAppImagePreview', () => {
     expect(result.originalBytes).toBe(source.length)
   })
 
+  it('supports a small avatar-specific preview preset', async () => {
+    const source = solidPng(640, 480, [53, 88, 212, 255])
+    const result = await createAppImagePreview(source, 'image/png', {
+      maxEdge: 128,
+      quality: 65,
+      preserveAnimation: false,
+    })
+
+    expect(result.optimized).toBe(true)
+    expect(result.mime).toBe('image/webp')
+    expect(result.width).toBe(128)
+    expect(result.height).toBe(96)
+    expect(result.data.length).toBeLessThan(source.length)
+  })
+
   it('does not alter non-image downloads', async () => {
     const source = Buffer.from('hello')
     const result = await createAppImagePreview(source, 'text/plain')
@@ -36,7 +51,7 @@ describe('createAppImagePreview', () => {
       throw new Error('Sharp should not load')
     })
     const { createAppImagePreview: createWithoutSharp } = await import(
-      '../../packages/server/src/services/hermes/app-image-preview'
+      '../../packages/server/src/modules/studio/services/files/app-image-preview'
     )
     const source = Buffer.from('hello')
 
@@ -52,7 +67,7 @@ describe('createAppImagePreview', () => {
       throw new Error('Native Sharp runtime unavailable')
     })
     const { createAppImagePreview: createWithoutSharp } = await import(
-      '../../packages/server/src/services/hermes/app-image-preview'
+      '../../packages/server/src/modules/studio/services/files/app-image-preview'
     )
     const source = solidPng(4, 4, [53, 88, 212, 255])
 

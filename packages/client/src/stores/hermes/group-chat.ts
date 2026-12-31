@@ -1,9 +1,23 @@
+import { parseGroupTaskPlanMessage, isOlderGroupTaskPlan } from '@/utils/task-plan'
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { useSettingsStore } from './settings'
 import { primeCompletionSound } from '@/utils/completion-sound'
+import {
+    isPendingInteractionExpiredError,
+    notifyPendingInteractionExpired,
+    pendingInteractionDeadline,
+    type PendingInteractionSubmitResult,
+} from '@/utils/pending-interaction'
+import {
+    clarifyQuestionSummary,
+    hasBatchClarifyPayload,
+    normalizeClarifyQuestions,
+    type ClarifyQuestion,
+    type ClarifySubmitPayload,
+} from '@/utils/clarify'
 import { getActiveProfileName, getStoredUsername } from '@/api/client'
-import { fetchCurrentUser } from '@/api/auth'
+import { fetchCurrentUser } from '@/api/studio/auth'
 import { formatMessageWithReference, type Attachment, type ContentBlock, type MessageReference } from './chat'
 import {
     connectGroupChat,
@@ -13,12 +27,15 @@ import {
     getStoredUserName,
     type RoomInfo,
     type RoomAgent,
+    type RoomAgentSummary,
+    type GroupAgentActivity,
     type RoomAgentHandoffChain,
     type RoomAgentInput,
     type RoomSummaryConfig,
     type RoomSummaryState,
     type ChatMessage,
     type GroupChatMention,
+    type GroupExecutionQueueItem,
     type GroupWorkspaceDiffPayload,
     type MemberInfo,
     createRoom,
@@ -35,11 +52,11 @@ import {
     clearRoomContext,
     updateInviteCode as updateInviteCodeApi,
     updateRoomWorkspace as updateRoomWorkspaceApi,
-} from '@/api/hermes/group-chat'
+} from '@/api/studio/group-chat'
 import {
     getGroupChatAttachmentUrl,
     uploadGroupChatAttachments,
-} from '@/api/hermes/group-chat-attachments'
+} from '@/api/studio/group-chat-attachments'
 import { groupMessageAgent } from '@/utils/group-agent-avatar'
 
 type GroupChatSocket = ReturnType<typeof connectGroupChat>
@@ -85,11 +102,11 @@ function uid(): string {
 const STREAM_FINAL_CONTENT_RECOVERY_DELAY_MS = 300
 export const GROUP_CHAT_STREAM_FLUSH_INTERVAL_MS = 50
 export const GROUP_CHAT_MESSAGE_PAGE_SIZE = 150
-export const GROUP_CHAT_MAX_DISPLAY_MESSAGES = 600
 const GROUP_CHAT_JOIN_TIMEOUT_MS = 30000
 const GROUP_CHAT_TYPING_HEARTBEAT_MS = 2500
 const GROUP_CHAT_TYPING_IDLE_MS = 4000
 const GROUP_CHAT_REMOTE_TYPING_TTL_MS = 5000
+const GROUP_CHAT_EXECUTION_QUEUE_CAPABILITY_PREFIX = 'gc_execution_queue_capability:'
 
 function normalizeLocalFilePath(path: string): string {
     return /^[a-zA-Z]:\\/.test(path) ? path.replace(/\\/g, '/') : path
@@ -97,6 +114,17 @@ function normalizeLocalFilePath(path: string): string {
 
 function hasText(value?: string | null): boolean {
     return !!value?.trim()
+}
+
+function executionQueueCapability(roomId: string): string {
+    const key = `${GROUP_CHAT_EXECUTION_QUEUE_CAPABILITY_PREFIX}${roomId}`
+    const stored = localStorage.getItem(key)
+    if (stored && /^[a-f0-9]{64}$/i.test(stored)) return stored.toLowerCase()
+    const bytes = new Uint8Array(32)
+    globalThis.crypto.getRandomValues(bytes)
+    const capability = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+    localStorage.setItem(key, capability)
+    return capability
 }
 
 function authenticatedGroupUserId(authUserId: number): string {
@@ -120,6 +148,7 @@ function needsFinalContentRecovery(message: ChatMessage): boolean {
 }
 
 function mergeFinalMessage(existing: ChatMessage | null, msg: ChatMessage): ChatMessage {
+    if (existing && isOlderGroupTaskPlan(existing, msg)) return existing
     return {
         ...msg,
         content: hasText(msg.content) ? msg.content : existing?.content || msg.content || '',
@@ -141,6 +170,7 @@ export interface GroupPendingApproval {
     allowPermanent: boolean
     isMemoryWrite: boolean
     requestedAt: number
+    countdownDeadline: number
 }
 
 export interface GroupPendingClarify {
@@ -149,8 +179,13 @@ export interface GroupPendingClarify {
     clarifyId: string
     question: string
     choices: string[] | null
+    questions?: ClarifyQuestion[]
+    batch?: boolean
+    initialResponse: string
+    responseMode: string
     timeoutMs: number
     requestedAt: number
+    countdownDeadline: number
 }
 
 export const useGroupChatStore = defineStore('groupChat', () => {
@@ -176,12 +211,15 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     const roomName = ref('')
     const isJoining = ref(false)
     const error = ref<string | null>(null)
-    const typingUsers = ref<Map<string, { name: string; timer: ReturnType<typeof setTimeout> }>>(new Map())
+    const typingUsers = ref<Map<string, { name: string; timer: ReturnType<typeof setTimeout>; sequence: number }>>(new Map())
+    let remoteTypingSequence = 0
     const realtimeJoinedRoomId = ref<string | null>(null)
     const realtimeJoinedSocketId = ref<string | null>(null)
     const contextStatuses = ref<Map<string, { agentName: string; status: string }>>(new Map())
+    const activeAgentRuns = ref<Map<string, GroupAgentActivity>>(new Map())
     const roomSummaryStates = ref<Map<string, RoomSummaryState>>(new Map())
     const handoffChains = ref<Map<string, RoomAgentHandoffChain>>(new Map())
+    const executionQueue = ref<GroupExecutionQueueItem[]>([])
     const autoPlaySpeechEnabled = ref(false)
     const pendingApprovals = ref<Map<string, GroupPendingApproval>>(new Map())
     const pendingClarifies = ref<Map<string, GroupPendingClarify>>(new Map())
@@ -196,9 +234,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     const loadedMessageCount = ref(0)
     const hasMoreBefore = ref(false)
     const isLoadingOlderMessages = ref(false)
-    const hasReachedMessageDisplayLimit = computed(() =>
-        hasMoreBefore.value && loadedMessageCount.value >= GROUP_CHAT_MAX_DISPLAY_MESSAGES,
-    )
+    const olderMessagesError = ref<string | null>(null)
     const currentUserAvatar = ref('')
     const inviteGuest = ref(false)
     const activeInviteCode = ref('')
@@ -218,6 +254,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         loadedMessageCount.value = 0
         hasMoreBefore.value = false
         isLoadingOlderMessages.value = false
+        olderMessagesError.value = null
     }
 
     function streamDeltaKey(roomId: string, messageId: string): string {
@@ -370,6 +407,62 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         contextStatuses.value = new Map(contextStatuses.value)
     }
 
+    function activeAgentRunKey(roomId: string, agentId: string, runId: string): string {
+        return `${roomId}\u0000${agentId}\u0000${runId}`
+    }
+
+    function replaceActiveAgentRuns(activities: unknown): void {
+        const next = new Map<string, GroupAgentActivity>()
+        if (Array.isArray(activities)) {
+            for (const activity of activities) {
+                if (
+                    !activity ||
+                    typeof activity.roomId !== 'string' ||
+                    typeof activity.agentId !== 'string' ||
+                    typeof activity.runId !== 'string' ||
+                    (activity.status !== 'compressing' && activity.status !== 'replying')
+                ) continue
+                next.set(
+                    activeAgentRunKey(activity.roomId, activity.agentId, activity.runId),
+                    activity as GroupAgentActivity,
+                )
+            }
+        }
+        activeAgentRuns.value = next
+    }
+
+    function applyActiveAgentRun(activity: GroupAgentActivity): void {
+        if (!activity.roomId || !activity.agentId || !activity.runId) return
+        const key = activeAgentRunKey(activity.roomId, activity.agentId, activity.runId)
+        const next = new Map(activeAgentRuns.value)
+        if (activity.status === 'ready') next.delete(key)
+        else next.set(key, activity)
+        activeAgentRuns.value = next
+    }
+
+    function clearActiveAgentRunsForRoom(roomId: string, agentId?: string): void {
+        const next = new Map(activeAgentRuns.value)
+        for (const [key, activity] of next) {
+            if (activity.roomId === roomId && (!agentId || activity.agentId === agentId)) {
+                next.delete(key)
+            }
+        }
+        activeAgentRuns.value = next
+    }
+
+    function activeAgentRunsForRoom(roomId: string): GroupAgentActivity[] {
+        return [...activeAgentRuns.value.values()].filter(activity => activity.roomId === roomId)
+    }
+
+    function activeAgentIdsForRoom(roomId: string): string[] {
+        return [...new Set(activeAgentRunsForRoom(roomId).map(activity => activity.agentId))]
+    }
+
+    function isAgentRunActive(roomId: string, agentId: string, runId: string | null | undefined): boolean {
+        if (!roomId || !agentId || !runId) return false
+        return activeAgentRuns.value.has(activeAgentRunKey(roomId, agentId, runId))
+    }
+
     // Computed: returns first active status for backward compat
     const contextStatus = computed(() => {
         for (const [, status] of contextStatuses.value) {
@@ -392,7 +485,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         return null
     })
 
-    function upsertPendingApproval(data: { roomId: string; agentName?: string; approval_id?: string; command?: string; description?: string; choices?: string[]; allow_permanent?: boolean; requested_at?: number }) {
+    function upsertPendingApproval(data: { roomId: string; agentName?: string; approval_id?: string; command?: string; description?: string; choices?: string[]; allow_permanent?: boolean; timeout_ms?: number; remaining_timeout_ms?: number; requested_at?: number }) {
         if (!data.roomId || !data.approval_id) return
         const description = data.description || ''
         const normalizedDescription = description.trim().toLowerCase().replace(/\s+/g, ' ')
@@ -414,19 +507,39 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             allowPermanent: Boolean(data.allow_permanent),
             isMemoryWrite,
             requestedAt: Number(data.requested_at) || Date.now(),
+            countdownDeadline: pendingInteractionDeadline(data.remaining_timeout_ms, data.timeout_ms),
         })
     }
 
-    function upsertPendingClarify(data: { roomId: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; timeout_ms?: number; requested_at?: number }) {
+    function upsertPendingClarify(data: {
+        roomId: string
+        agentName?: string
+        clarify_id?: string
+        question?: string
+        choices?: string[] | null
+        questions?: unknown
+        initial_response?: string
+        response_mode?: string
+        timeout_ms?: number
+        remaining_timeout_ms?: number
+        requested_at?: number
+    }) {
         if (!data.roomId || !data.clarify_id) return
+        const questions = normalizeClarifyQuestions(data as Record<string, unknown>)
+        const first = questions[0]
         pendingClarifies.value.set(pendingClarifyKey(data.roomId, data.clarify_id), {
             roomId: data.roomId,
             agentName: data.agentName || '',
             clarifyId: data.clarify_id,
-            question: data.question || '',
-            choices: Array.isArray(data.choices) ? data.choices.map(String) : null,
+            question: first?.question || clarifyQuestionSummary(questions, data.question || ''),
+            choices: first?.choices ?? (Array.isArray(data.choices) ? data.choices.map(String) : null),
+            questions,
+            batch: hasBatchClarifyPayload(data as Record<string, unknown>),
+            initialResponse: String(data.initial_response || ''),
+            responseMode: String(data.response_mode || ''),
             timeoutMs: Number(data.timeout_ms) || 300_000,
             requestedAt: Number(data.requested_at) || Date.now(),
+            countdownDeadline: pendingInteractionDeadline(data.remaining_timeout_ms, data.timeout_ms),
         })
     }
 
@@ -463,6 +576,29 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         else rooms.value.push(room)
     }
 
+    function summarizeRoomAgents(roomAgents: RoomAgent[]): RoomAgentSummary[] {
+        return roomAgents.map(({ id, roomId, agentId, agent, name, avatar }) => ({
+            id,
+            roomId,
+            agentId,
+            agent,
+            name,
+            avatar,
+        }))
+    }
+
+    function projectRoomAgents(roomId: string, roomAgents: RoomAgent[]) {
+        const room = rooms.value.find(candidate => candidate.id === roomId)
+        if (!room) return
+        room.agents = summarizeRoomAgents(roomAgents)
+        rooms.value = [...rooms.value]
+    }
+
+    function roomAgentsForRoom(roomId: string): RoomAgentSummary[] {
+        if (roomId === currentRoomId.value) return summarizeRoomAgents(agents.value)
+        return rooms.value.find(room => room.id === roomId)?.agents || []
+    }
+
     function clearRemoteTypingState() {
         for (const entry of typingUsers.value.values()) clearTimeout(entry.timer)
         typingUsers.value = new Map()
@@ -471,16 +607,34 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     function refreshRemoteTypingUser(userId: string, userName: string) {
         const existing = typingUsers.value.get(userId)
         if (existing) clearTimeout(existing.timer)
+        const sequence = ++remoteTypingSequence
         const timer = setTimeout(() => {
+            if (typingUsers.value.get(userId)?.sequence !== sequence) return
             typingUsers.value.delete(userId)
             typingUsers.value = new Map(typingUsers.value)
         }, GROUP_CHAT_REMOTE_TYPING_TTL_MS)
-        typingUsers.value.set(userId, { name: userName, timer })
+        typingUsers.value.set(userId, { name: userName, timer, sequence })
         typingUsers.value = new Map(typingUsers.value)
     }
 
     function isUserTyping(memberUserId: string) {
         return typingUsers.value.has(memberUserId)
+    }
+
+    function applyRoomSummaryState(summary: RoomSummaryState) {
+        if (!summary?.roomId) return
+        const previous = roomSummaryStates.value.get(summary.roomId)
+        if (previous && (previous.version > summary.version
+            || (previous.version === summary.version && previous.updatedAt > summary.updatedAt))) return
+        roomSummaryStates.value.set(summary.roomId, summary)
+        roomSummaryStates.value = new Map(roomSummaryStates.value)
+    }
+
+    function clearCurrentRoomTransientState() {
+        emitStopTyping()
+        clearRemoteTypingState()
+        contextStatuses.value.clear()
+        executionQueue.value = []
     }
 
     function snapshotCurrentMessageAgents(roomAgents: RoomAgent[]) {
@@ -559,6 +713,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         if (res.agents) {
             snapshotCurrentMessageAgents(agents.value)
             agents.value = mergeRoomAgentRoster(res.agents)
+            if (res.roomId) projectRoomAgents(res.roomId, agents.value)
         }
         if (res.roomName) roomName.value = res.roomName
         if (typeof res.agentLinkToken === 'string') agentLinkToken.value = res.agentLinkToken
@@ -566,11 +721,20 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         if (currentMember?.name) userName.value = currentMember.name
         if (currentMember?.avatar) currentUserAvatar.value = currentMember.avatar
         if (options.syncMessages && Array.isArray(res.messages)) {
+            // Deltas received before the snapshot are already represented in it.
+            // Flush before replacing rows so the batching timer cannot replay them.
+            flushPendingStreamDeltas(currentRoomId.value || undefined)
             captureHistoricalMessageAgents(res.messages)
             const byId = new Map(messages.value.map(message => [message.id, message]))
             for (const message of res.messages) {
                 const existing = byId.get(message.id)
-                byId.set(message.id, existing ? { ...existing, ...message } : message)
+                if (existing && isOlderGroupTaskPlan(existing, message)) continue
+                const isStreaming = message.isStreaming === true || message.finish_reason === 'streaming'
+                // A late snapshot must not reopen a message already finalized here.
+                if (isStreaming && existing && !existing.isStreaming && existing.finish_reason !== 'streaming') continue
+                byId.set(message.id, isStreaming
+                    ? { ...existing, ...message, isStreaming: true }
+                    : mergeFinalMessage(existing || null, message))
             }
             messages.value = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp)
             if (typeof res.total === 'number' || typeof res.hasMore === 'boolean') {
@@ -586,6 +750,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         clearRemoteTypingState()
         if (res.typingUsers) {
             for (const u of res.typingUsers) {
+                if (u.userId === userId.value) continue
                 refreshRemoteTypingUser(u.userId, u.userName)
             }
         }
@@ -598,6 +763,8 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         } else {
             contextStatuses.value.clear()
         }
+        if (res.roomSummary?.roomId === currentRoomId.value) applyRoomSummaryState(res.roomSummary)
+        executionQueue.value = Array.isArray(res.executionQueue) ? res.executionQueue : []
         if (typeof res.roomId === 'string' && res.roomId) {
             replaceRoomPendingInteractions(res.roomId, res.pendingApprovals, res.pendingClarifies)
         }
@@ -606,6 +773,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     let connectPromise: Promise<void> | null = null
     let boundSocket: GroupChatSocket | null = null
     let connectionGeneration = 0
+    let roomSelectionSequence = 0
     let pendingRealtimeJoin: { key: string; promise: Promise<void> } | null = null
 
     async function waitForRealtimeSocket(socket: GroupChatSocket): Promise<void> {
@@ -642,7 +810,9 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     }
 
     async function joinRealtimeRoom(roomId: string, options: { syncMessages?: boolean; inviteCode?: string } = {}) {
+        const selectionSequence = roomSelectionSequence
         const socket = await ensureRealtimeSocket()
+        if (selectionSequence !== roomSelectionSequence) return
         const socketId = socket.id
         if (!socketId) throw new Error('Group chat socket not connected')
         if (
@@ -650,7 +820,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             realtimeJoinedSocketId.value === socketId
         ) return
 
-        const joinKey = `${socketId}:${roomId}`
+        const joinKey = `${socketId}:${roomId}:${selectionSequence}`
         if (pendingRealtimeJoin?.key === joinKey) {
             await pendingRealtimeJoin.promise
             return
@@ -684,7 +854,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
                 description: storedDescription || undefined,
                 avatar: storedAvatar || undefined,
             }, (res: any) => {
-                if (currentRoomId.value !== roomId) {
+                if (currentRoomId.value !== roomId || selectionSequence !== roomSelectionSequence) {
                     finish(resolve)
                     return
                 }
@@ -813,6 +983,9 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             socket.emit('load_pending_approvals', {}, (res: { pendingApprovals?: unknown } | undefined) => {
                 replacePendingApprovalSnapshots(res?.pendingApprovals)
             })
+            socket.emit('load_room_agent_activities', {}, (res: { activities?: unknown } | undefined) => {
+                replaceActiveAgentRuns(res?.activities)
+            })
             const roomId = currentRoomId.value
             if (roomId) {
                 void joinRealtimeRoom(roomId, {
@@ -835,6 +1008,9 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             pendingRealtimeJoin = null
             clearPendingStreamDeltas()
             resetLocalTypingState()
+            clearRemoteTypingState()
+            contextStatuses.value.clear()
+            activeAgentRuns.value = new Map()
         })
 
         socket.on('connect_error', (err: Error) => {
@@ -970,6 +1146,8 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             roomName.value = ''
             clearRemoteTypingState()
             contextStatuses.value.clear()
+            clearActiveAgentRunsForRoom(data.roomId)
+            executionQueue.value = []
             pendingApprovals.value.clear()
             pendingClarifies.value.clear()
         })
@@ -988,6 +1166,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
                 agents.value = Array.isArray(data.agents)
                     ? mergeRoomAgentRoster(data.agents)
                     : []
+                projectRoomAgents(data.roomId, agents.value)
             }
         })
 
@@ -1017,11 +1196,46 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             }
         })
 
-        socket.on('room_summary_updated', (summary: RoomSummaryState) => {
-            if (!summary?.roomId) return
-            roomSummaryStates.value.set(summary.roomId, summary)
-            roomSummaryStates.value = new Map(roomSummaryStates.value)
+        socket.on('room_agent_activity', (data: GroupAgentActivity) => {
+            applyActiveAgentRun(data)
         })
+
+        socket.on('execution_queue_updated', (data: { roomId: string; items?: GroupExecutionQueueItem[] }) => {
+            if (data.roomId !== currentRoomId.value) return
+            executionQueue.value = Array.isArray(data.items) ? data.items : []
+        })
+
+        socket.on('message_retracted', (data: {
+            roomId: string
+            messageId: string
+            messageCount?: number
+            totalTokens?: number
+            lastActiveAt?: number
+        }) => {
+            if (!data.roomId || !data.messageId) return
+            executionQueue.value = executionQueue.value.filter(item => item.messageId !== data.messageId)
+            const room = rooms.value.find(item => item.id === data.roomId)
+            if (room) {
+                if (typeof data.totalTokens === 'number') room.totalTokens = data.totalTokens
+                if (typeof data.lastActiveAt === 'number') room.lastActiveAt = data.lastActiveAt
+                sortRoomsByActivity()
+            }
+            roomSummaryStates.value.delete(data.roomId)
+            roomSummaryStates.value = new Map(roomSummaryStates.value)
+            const reference = messageReferences.value.get(data.roomId)
+            if (reference?.id === data.messageId) clearMessageReference(data.roomId)
+            if (data.roomId !== currentRoomId.value) return
+            flushPendingStreamDeltas(data.roomId, data.messageId)
+            const removed = messages.value.some(message => message.id === data.messageId)
+            messages.value = messages.value.filter(message => message.id !== data.messageId)
+            if (removed) loadedMessageCount.value = Math.max(0, loadedMessageCount.value - 1)
+            totalMessages.value = typeof data.messageCount === 'number'
+                ? Math.max(0, data.messageCount)
+                : Math.max(0, totalMessages.value - (removed ? 1 : 0))
+            hasMoreBefore.value = loadedMessageCount.value < totalMessages.value
+        })
+
+        socket.on('room_summary_updated', applyRoomSummaryState)
 
         socket.on('handoff_updated', (chain: RoomAgentHandoffChain) => {
             if (!chain?.chainId || chain.roomId !== currentRoomId.value) return
@@ -1029,7 +1243,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             handoffChains.value = new Map(handoffChains.value)
         })
 
-        socket.on('approval.requested', (data: { roomId: string; agentName?: string; approval_id?: string; command?: string; description?: string; choices?: string[]; allow_permanent?: boolean }) => {
+        socket.on('approval.requested', (data: { roomId: string; agentName?: string; approval_id?: string; command?: string; description?: string; choices?: string[]; allow_permanent?: boolean; timeout_ms?: number; remaining_timeout_ms?: number; requested_at?: number }) => {
             upsertPendingApproval(data)
             pendingApprovals.value = new Map(pendingApprovals.value)
         })
@@ -1040,7 +1254,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             pendingApprovals.value = new Map(pendingApprovals.value)
         })
 
-        socket.on('clarify.requested', (data: { roomId: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; timeout_ms?: number }) => {
+        socket.on('clarify.requested', (data: { roomId: string; agentName?: string; clarify_id?: string; question?: string; choices?: string[] | null; initial_response?: string; response_mode?: string; timeout_ms?: number; remaining_timeout_ms?: number; requested_at?: number }) => {
             upsertPendingClarify(data)
             pendingClarifies.value = new Map(pendingClarifies.value)
         })
@@ -1070,10 +1284,15 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             agentHandoffEnabled?: number
             agentHandoffMaxDepth?: number | null
             agentHandoffUnlimited?: number
+            lastActiveAt?: number
         }) => {
             const room = rooms.value.find(r => r.id === data.roomId)
             if (!room) return
             if (typeof data.totalTokens === 'number') room.totalTokens = data.totalTokens
+            if (typeof data.lastActiveAt === 'number') {
+                room.lastActiveAt = data.lastActiveAt
+                sortRoomsByActivity()
+            }
             if (typeof data.allowGuestAgents === 'number') room.allowGuestAgents = data.allowGuestAgents
             if (data.guestAgentApproval === 'owner') room.guestAgentApproval = data.guestAgentApproval
             if (typeof data.maxGuestAgentsPerMember === 'number') {
@@ -1082,6 +1301,9 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             if (typeof data.allowRemoteWorkspaceAccess === 'number') {
                 room.allowRemoteWorkspaceAccess = data.allowRemoteWorkspaceAccess
             }
+            const handoffPolicyChanged = Object.prototype.hasOwnProperty.call(data, 'agentHandoffEnabled')
+                || Object.prototype.hasOwnProperty.call(data, 'agentHandoffMaxDepth')
+                || Object.prototype.hasOwnProperty.call(data, 'agentHandoffUnlimited')
             if (typeof data.agentHandoffEnabled === 'number') {
                 room.agentHandoffEnabled = data.agentHandoffEnabled
             }
@@ -1090,6 +1312,12 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             }
             if (typeof data.agentHandoffUnlimited === 'number') {
                 room.agentHandoffUnlimited = data.agentHandoffUnlimited
+            }
+            if (handoffPolicyChanged) {
+                for (const [chainId, chain] of handoffChains.value) {
+                    if (chain.roomId === data.roomId) handoffChains.value.delete(chainId)
+                }
+                handoffChains.value = new Map(handoffChains.value)
             }
             if (typeof data.name === 'string' && data.name.trim()) {
                 room.name = data.name.trim()
@@ -1107,6 +1335,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
                 if (chain.roomId === data.roomId) handoffChains.value.delete(chainId)
             }
             handoffChains.value = new Map(handoffChains.value)
+            clearActiveAgentRunsForRoom(data.roomId)
             if (data.roomId === currentRoomId.value) {
                 clearPendingStreamDeltas()
                 messages.value = []
@@ -1114,6 +1343,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
                 resetMessagePaging()
                 clearRemoteTypingState()
                 contextStatuses.value.clear()
+                executionQueue.value = []
                 pendingApprovals.value.clear()
                 pendingClarifies.value.clear()
             }
@@ -1123,6 +1353,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     }
 
     function disconnect() {
+        roomSelectionSequence += 1
         connectionGeneration += 1
         resetLocalTypingState()
         clearRemoteTypingState()
@@ -1142,6 +1373,8 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         agents.value = []
         roomName.value = ''
         contextStatuses.value.clear()
+        activeAgentRuns.value = new Map()
+        executionQueue.value = []
         roomSummaryStates.value.clear()
         handoffChains.value.clear()
         pendingApprovals.value.clear()
@@ -1190,19 +1423,19 @@ export const useGroupChatStore = defineStore('groupChat', () => {
 
     // ─── Room Actions ──────────────────────────────────────
     async function joinRoom(roomId: string) {
+        const sequence = ++roomSelectionSequence
         isJoining.value = true
         error.value = null
 
         try {
             const res = await getRoomDetail(roomId)
-            const previousRoomId = currentRoomId.value
-            if (previousRoomId && previousRoomId !== res.room.id) emitStopTyping(previousRoomId)
+            if (sequence !== roomSelectionSequence) return
+            clearCurrentRoomTransientState()
             clearPendingStreamDeltas()
-            upsertRoom(res.room)
+            upsertRoom({ ...res.room, agents: summarizeRoomAgents(res.agents || []) })
             currentRoomId.value = res.room.id
             realtimeJoinedRoomId.value = null
             realtimeJoinedSocketId.value = null
-            if (previousRoomId !== res.room.id) clearRemoteTypingState()
             roomName.value = res.room.name
             historicalMessageAgents.value = []
             captureHistoricalMessageAgents(res.messages)
@@ -1210,24 +1443,27 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             handoffChains.value = new Map((res.handoffChains || []).map(chain => [chain.chainId, chain]))
             applyMessagePaging(res)
             agents.value = res.agents
+            projectRoomAgents(res.room.id, agents.value)
             members.value = res.members || []
-            await joinRealtimeRoom(res.room.id)
+            await joinRealtimeRoom(res.room.id, { syncMessages: true })
         } catch (err: any) {
+            if (sequence !== roomSelectionSequence) return
             error.value = err.message
             throw err
         } finally {
-            isJoining.value = false
+            if (sequence === roomSelectionSequence) isJoining.value = false
         }
     }
 
     async function loadOlderMessages(): Promise<boolean> {
         const roomId = currentRoomId.value
         if (!roomId || isLoadingOlderMessages.value || !hasMoreBefore.value) return false
-        const offset = loadedMessageCount.value
-        if (offset >= GROUP_CHAT_MAX_DISPLAY_MESSAGES) return false
+        const before = messages.value[0]?.id
+        if (!before) return false
         isLoadingOlderMessages.value = true
+        olderMessagesError.value = null
         try {
-            const limit = Math.min(GROUP_CHAT_MESSAGE_PAGE_SIZE, GROUP_CHAT_MAX_DISPLAY_MESSAGES - offset)
+            const limit = GROUP_CHAT_MESSAGE_PAGE_SIZE
             const res = inviteGuest.value
                 ? await new Promise<{
                     messages: ChatMessage[]
@@ -1239,22 +1475,23 @@ export const useGroupChatStore = defineStore('groupChat', () => {
                         reject(new Error('Group chat socket not connected'))
                         return
                     }
-                    socket.emit('load_messages', { roomId, offset, limit }, (response: any) => {
+                    socket.emit('load_messages', { roomId, before, limit, history: true }, (response: any) => {
                         if (response?.error) reject(new Error(response.error))
                         else resolve(response)
                     })
                 })
-                : await getRoomDetail(roomId, { offset, limit })
+                : await getRoomDetail(roomId, { before, limit, history: true })
+            if (currentRoomId.value !== roomId) return false
             const existingIds = new Set(messages.value.map(message => message.id))
             captureHistoricalMessageAgents(res.messages)
             const olderMessages = res.messages.filter(message => !existingIds.has(message.id))
             messages.value = [...olderMessages, ...messages.value]
-            loadedMessageCount.value = offset + res.messages.length
+            loadedMessageCount.value = messages.value.length
             totalMessages.value = res.total ?? totalMessages.value
             hasMoreBefore.value = res.hasMore ?? loadedMessageCount.value < totalMessages.value
             return olderMessages.length > 0
         } catch (err: any) {
-            error.value = err.message
+            olderMessagesError.value = err.message
             return false
         } finally {
             isLoadingOlderMessages.value = false
@@ -1307,7 +1544,13 @@ export const useGroupChatStore = defineStore('groupChat', () => {
 
         emitStopTyping(roomId)
         return new Promise<void>((resolve, reject) => {
-            socket.emit('message', { roomId, id: messageId, content: finalContent, mentions }, (res: { id?: string; error?: string }) => {
+            socket.emit('message', {
+                roomId,
+                id: messageId,
+                content: finalContent,
+                mentions,
+                executionQueueCapability: executionQueueCapability(roomId),
+            }, (res: { id?: string; error?: string }) => {
                 if (res.error) {
                     messages.value = messages.value.filter(m => m.id !== messageId)
                     reject(new Error(res.error))
@@ -1352,7 +1595,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
                 },
                 workspace: workspace || undefined,
             })
-            upsertRoom(res.room)
+            upsertRoom({ ...res.room, agents: summarizeRoomAgents(res.agents || []) })
             return res
         } catch (err: any) {
             error.value = err.message
@@ -1361,10 +1604,13 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     }
 
     async function joinByCode(code: string, options: { guest?: boolean } = {}) {
+        const sequence = ++roomSelectionSequence
         try {
             const normalizedCode = code.trim()
             if (!normalizedCode) throw new Error('Invite code is required')
             const res = await joinRoomByCode(normalizedCode)
+            if (sequence !== roomSelectionSequence) return
+            clearCurrentRoomTransientState()
             clearPendingStreamDeltas()
             inviteGuest.value = options.guest === true
             activeInviteCode.value = normalizedCode
@@ -1374,9 +1620,11 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             realtimeJoinedSocketId.value = null
             roomName.value = res.room.name
             await connect({ inviteCode: normalizedCode, guest: options.guest })
+            if (sequence !== roomSelectionSequence) return
             await joinRealtimeRoom(res.room.id, { syncMessages: true, inviteCode: normalizedCode })
             return res.room
         } catch (err: any) {
+            if (sequence !== roomSelectionSequence) return
             error.value = err.message
             throw err
         }
@@ -1386,6 +1634,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         try {
             await deleteRoomApi(roomId)
             rooms.value = rooms.value.filter(r => r.id !== roomId)
+            clearActiveAgentRunsForRoom(roomId)
             roomSummaryStates.value.delete(roomId)
             roomSummaryStates.value = new Map(roomSummaryStates.value)
             for (const [chainId, chain] of handoffChains.value) {
@@ -1416,7 +1665,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     async function cloneRoom(roomId: string, data?: { name?: string; inviteCode?: string }) {
         try {
             const res = await cloneRoomApi(roomId, data)
-            upsertRoom(res.room)
+            upsertRoom({ ...res.room, agents: summarizeRoomAgents(res.agents || []) })
             return res
         } catch (err: any) {
             error.value = err.message
@@ -1429,17 +1678,24 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         const roomId = currentRoomId.value
         try {
             const res = await clearRoomContext(roomId)
-            clearPendingStreamDeltas()
-            messages.value = []
-            historicalMessageAgents.value = []
             clearMessageReference(roomId)
-            resetMessagePaging()
-            clearRemoteTypingState()
-            contextStatuses.value.clear()
+            if (currentRoomId.value === roomId) {
+                clearPendingStreamDeltas()
+                messages.value = []
+                historicalMessageAgents.value = []
+                resetMessagePaging()
+                clearRemoteTypingState()
+                contextStatuses.value.clear()
+            }
+            clearActiveAgentRunsForRoom(roomId)
             roomSummaryStates.value.delete(roomId)
             roomSummaryStates.value = new Map(roomSummaryStates.value)
-            const idx = rooms.value.findIndex(r => r.id === currentRoomId.value)
-            if (idx >= 0 && res.room) rooms.value[idx] = res.room
+            const idx = rooms.value.findIndex(r => r.id === roomId)
+            if (idx >= 0 && res.room) {
+                // Clearing history leaves the Agent roster intact. This response
+                // contains room metadata only; retain the sidebar's cached roster.
+                rooms.value[idx] = { ...rooms.value[idx], ...res.room }
+            }
             return res
         } catch (err: any) {
             error.value = err.message
@@ -1484,6 +1740,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             const res = await listAgents(roomId)
             snapshotCurrentMessageAgents(agents.value)
             agents.value = mergeRoomAgentRoster(res.agents)
+            projectRoomAgents(roomId, agents.value)
         } catch { /* ignore */ }
     }
 
@@ -1500,6 +1757,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             } else {
                 agents.value = [...agents.value, res.agent]
             }
+            projectRoomAgents(roomId, agents.value)
             return res.agent
         } catch (err: any) {
             error.value = err.message
@@ -1513,6 +1771,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             agents.value = mergeRoomAgentRoster(res.agents ?? agents.value.map(agent => (
                 agent.id === agentId || agent.agentId === agentId ? res.agent : agent
             )))
+            projectRoomAgents(roomId, agents.value)
             if (res.members) members.value = res.members
             return res.agent
         } catch (err: any) {
@@ -1533,6 +1792,8 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             agents.value = mergeRoomAgentRoster(
                 res.agents ?? agents.value.filter(a => a.id !== agentId && a.agentId !== agentId),
             )
+            projectRoomAgents(roomId, agents.value)
+            if (target) clearActiveAgentRunsForRoom(roomId, target.id)
             if (res.members) members.value = res.members
         } catch (err: any) {
             error.value = err.message
@@ -1561,6 +1822,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             agents.value = mergeRoomAgentRoster(
                 res.agents ?? agents.value.filter(agent => agent.ownerMemberId !== memberUserId),
             )
+            projectRoomAgents(roomId, agents.value)
         } catch (err: any) {
             error.value = err.message
             throw err
@@ -1634,66 +1896,123 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         })
     }
 
-    async function respondApprovalFor(roomId: string, approvalId: string, choice: GroupPendingApproval['choices'][number]) {
+    async function respondApprovalFor(roomId: string, approvalId: string, choice: GroupPendingApproval['choices'][number]): Promise<PendingInteractionSubmitResult> {
         const key = pendingApprovalKey(roomId, approvalId)
         const pending = pendingApprovals.value.get(key)
-        if (!pending) return
+        if (!pending) return 'missing'
         const socket = await ensureRealtimeSocket()
         let resolved = false
-        await new Promise<void>((resolve, reject) => {
-            socket.emit('approval.respond', {
-                roomId: pending.roomId,
-                approval_id: pending.approvalId,
-                choice,
-            }, (res: any) => {
-                if (res?.error) reject(new Error(res.error))
-                else {
-                    resolved = res?.resolved !== false
-                    resolve()
-                }
+        let stale = false
+        try {
+            await new Promise<void>((resolve, reject) => {
+                socket.emit('approval.respond', {
+                    roomId: pending.roomId,
+                    approval_id: pending.approvalId,
+                    choice,
+                }, (res: any) => {
+                    if (res?.error) reject(new Error(res.error))
+                    else {
+                        resolved = res?.resolved !== false
+                        stale = res?.stale === true
+                        resolve()
+                    }
+                })
             })
-        })
+        } catch (error) {
+            if (!isPendingInteractionExpiredError(error)) throw error
+            stale = true
+            resolved = true
+        }
         if (resolved) {
             pendingApprovals.value.delete(key)
             pendingApprovals.value = new Map(pendingApprovals.value)
         }
+        if (stale) {
+            notifyPendingInteractionExpired()
+            return 'expired'
+        }
+        return 'submitted'
     }
 
-    async function respondApproval(choice: GroupPendingApproval['choices'][number]) {
+    async function respondApproval(choice: GroupPendingApproval['choices'][number]): Promise<PendingInteractionSubmitResult> {
         const pending = activePendingApproval.value
-        if (!pending) return
-        await respondApprovalFor(pending.roomId, pending.approvalId, choice)
+        if (!pending) return 'missing'
+        return respondApprovalFor(pending.roomId, pending.approvalId, choice)
     }
 
-    async function respondClarifyFor(roomId: string, clarifyId: string, response: string) {
+    async function respondClarifyFor(
+        roomId: string,
+        clarifyId: string,
+        response: string | ClarifySubmitPayload,
+    ): Promise<PendingInteractionSubmitResult> {
         const key = pendingClarifyKey(roomId, clarifyId)
         const pending = pendingClarifies.value.get(key)
-        if (!pending) return
+        if (!pending) return 'missing'
         const socket = await ensureRealtimeSocket()
         let resolved = false
-        await new Promise<void>((resolve, reject) => {
-            socket.emit('clarify.respond', {
-                roomId: pending.roomId,
-                clarify_id: pending.clarifyId,
-                response,
-            }, (res: any) => {
-                if (res?.error) reject(new Error(res.error))
-                else {
-                    resolved = res?.resolved !== false
-                    resolve()
-                }
+        let stale = false
+        try {
+            await new Promise<void>((resolve, reject) => {
+                const payload = typeof response === 'string'
+                    ? {
+                        roomId: pending.roomId,
+                        clarify_id: pending.clarifyId,
+                        response,
+                    }
+                    : {
+                        roomId: pending.roomId,
+                        clarify_id: pending.clarifyId,
+                        answers: response.answers,
+                        outcome: response.outcome,
+                    }
+                socket.emit('clarify.respond', payload, (res: any) => {
+                    if (res?.error) reject(new Error(res.error))
+                    else {
+                        resolved = res?.resolved !== false
+                        stale = res?.stale === true
+                        resolve()
+                    }
+                })
             })
-        })
+        } catch (error) {
+            if (!isPendingInteractionExpiredError(error)) throw error
+            stale = true
+            resolved = true
+        }
         if (resolved) {
             pendingClarifies.value.delete(key)
             pendingClarifies.value = new Map(pendingClarifies.value)
         }
+        if (stale) {
+            notifyPendingInteractionExpired()
+            return 'expired'
+        }
+        return 'submitted'
     }
 
-    async function respondClarify(response: string) {
+    async function respondClarify(response: string | ClarifySubmitPayload): Promise<PendingInteractionSubmitResult> {
         const pending = activePendingClarify.value
-        if (!pending) return
-        await respondClarifyFor(pending.roomId, pending.clarifyId, response)
+        if (!pending) return 'missing'
+        return respondClarifyFor(pending.roomId, pending.clarifyId, response)
+    }
+
+    async function cancelExecutionQueueItem(queueId: string) {
+        const roomId = currentRoomId.value
+        if (!roomId) return
+        const socket = await ensureRealtimeRoomReady(roomId)
+        await new Promise<void>((resolve, reject) => {
+            socket.emit('cancel_execution_queue_item', {
+                roomId,
+                queueId,
+                executionQueueCapability: executionQueueCapability(roomId),
+            }, (res: any) => {
+                if (res?.error) {
+                    reject(new Error(res.error))
+                    return
+                }
+                resolve()
+            })
+        })
     }
 
     return {
@@ -1710,8 +2029,11 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         error,
         contextStatus,
         contextStatuses,
+        activeAgentRuns,
         roomSummaryStates,
+        applyRoomSummaryState,
         handoffChains,
+        executionQueue,
         pendingApprovals,
         pendingClarifies,
         activePendingApproval,
@@ -1722,7 +2044,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         loadedMessageCount,
         hasMoreBefore,
         isLoadingOlderMessages,
-        hasReachedMessageDisplayLimit,
+        olderMessagesError,
         userId,
         userName,
         currentUserAvatar,
@@ -1732,6 +2054,10 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         agentPairingRevision,
         // Computed
         sortedMessages,
+        activeAgentRunsForRoom,
+        activeAgentIdsForRoom,
+        roomAgentsForRoom,
+        isAgentRunActive,
         memberNames,
         typingNames,
         typingText,
@@ -1755,6 +2081,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         respondApprovalFor,
         respondClarify,
         respondClarifyFor,
+        cancelExecutionQueueItem,
         createNewRoom,
         joinByCode,
         deleteRoom,
@@ -1910,7 +2237,7 @@ function mapGroupMessages(msgs: ChatMessage[], activeAgentNames = new Set<string
             !msg.tool_calls?.length &&
             !runtimePayloadText((msg as any).content).trim() &&
             !msg.reasoning?.trim() &&
-            (!msg.isStreaming || msg.finish_reason === 'streaming')
+            !msg.isStreaming
         ) {
             continue
         }
@@ -1934,6 +2261,11 @@ function mapGroupMessages(msgs: ChatMessage[], activeAgentNames = new Set<string
             continue
         }
 
+        const taskPlan = parseGroupTaskPlanMessage(msg)
+        if (taskPlan) {
+            result.push({ ...msg, role: 'assistant', content: '', taskPlan })
+            continue
+        }
         if (msg.role === 'tool') {
             const tcId = msg.tool_call_id || ''
             const pairKey = groupToolPairKey(msg, tcId)
@@ -2003,7 +2335,8 @@ export function groupAgentRunMessages(messages: ChatMessage[]): ChatMessage[] {
             result.push(message)
             continue
         }
-        const groupKey = `${message.senderId}\u0000${runId}`
+        const ownerId = String(message.senderAgentRecordId || message.senderId || '').trim()
+        const groupKey = `${ownerId}\u0000${runId}`
         const existing = groupedByRun.get(groupKey)
         if (existing) {
             existing.runItems!.push(message)
@@ -2012,7 +2345,7 @@ export function groupAgentRunMessages(messages: ChatMessage[]): ChatMessage[] {
         }
         const grouped: ChatMessage = {
             ...message,
-            id: `group-agent-run:${message.senderId}:${runId}`,
+            id: `group-agent-run:${ownerId}:${runId}`,
             run_id: runId,
             role: 'agent_run',
             content: '',
@@ -2026,7 +2359,7 @@ export function groupAgentRunMessages(messages: ChatMessage[]): ChatMessage[] {
         result.push(grouped)
     }
     for (const grouped of groupedByRun.values()) {
-        grouped.runItems!.sort((left, right) => left.timestamp - right.timestamp)
+        grouped.runItems!.sort((left, right) => Number(Boolean(left.taskPlan)) - Number(Boolean(right.taskPlan)) || left.timestamp - right.timestamp)
     }
     return result
 }

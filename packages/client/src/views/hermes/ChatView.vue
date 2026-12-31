@@ -25,8 +25,15 @@ const routeProfile = computed(() => {
 })
 
 const isStandaloneChat = computed(() => route.meta?.standaloneChat === true)
-const isConnectionsPage = computed(() => route.name === 'hermes.connections')
-const productTitle = 'Hermes Studio'
+type ChatContentMode = 'chat' | 'connections' | 'agents' | 'models'
+
+const contentMode = computed<ChatContentMode>(() => {
+  if (route.name === 'hermes.connections') return 'connections'
+  if (route.name === 'hermes.agentManager') return 'agents'
+  if (route.name === 'hermes.models') return 'models'
+  return 'chat'
+})
+const productTitle = '我的助手'
 const tabTitle = computed(() => {
   if (route.name !== 'hermes.session' && route.name !== 'desktop.chat') return productTitle
   return chatStore.activeSession?.title?.trim() || productTitle
@@ -58,15 +65,23 @@ async function applyRouteProfile() {
 onMounted(async () => {
   chatStore.setRuntimeMode('default')
   appStore.loadModels()
-  // 先加载 profile，确保缓存 key 使用正确的 profile name；同时预取显示设置，
-  // 让聊天完成提示音不依赖用户先打开 Settings 页面。
-  await Promise.all([
+  void settingsStore.fetchSettings()
+  if (routeProfile.value) {
+    await profilesStore.fetchProfiles()
+    chatStore.validateSessionProfileFilter(profilesStore.profiles.map(profile => profile.name))
+    await applyRouteProfile()
+    await loadRouteSession()
+    return
+  }
+  const initialFilter = chatStore.sessionProfileFilter
+  const [,] = await Promise.all([
     profilesStore.fetchProfiles(),
-    settingsStore.fetchSettings(),
+    loadRouteSession(),
   ])
   chatStore.validateSessionProfileFilter(profilesStore.profiles.map(profile => profile.name))
-  await applyRouteProfile()
-  await loadRouteSession()
+  if (chatStore.sessionProfileFilter !== initialFilter) {
+    await loadRouteSession()
+  }
 })
 
 watch([routeSessionId, routeProfile], async ([sessionId]) => {
@@ -92,7 +107,7 @@ watch([routeSessionId, routeProfile], async ([sessionId]) => {
   <div class="chat-view" :class="{ 'chat-view--standalone': isStandaloneChat }">
     <ChatPanel
       :standalone="isStandaloneChat"
-      :content-mode="isConnectionsPage ? 'connections' : 'chat'"
+      :content-mode="contentMode"
     />
   </div>
 </template>
