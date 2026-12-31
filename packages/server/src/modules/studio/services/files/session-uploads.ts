@@ -22,9 +22,18 @@ async function uploadedFileRealPath(path: string, profile: string): Promise<stri
 }
 
 /** Call only for authenticated host input, never share-recipient packets. */
-export async function recordSessionUploadAttachments(sessionId: string, profile: string, input: unknown): Promise<void> {
+export async function recordSessionUploadAttachments(
+  sessionId: string,
+  profile: string,
+  input: unknown,
+  options?: { allowUnpersistedSession?: boolean },
+): Promise<void> {
   const session = getSession(sessionId)
-  if (!session || session.profile !== profile) return
+  if (session) {
+    if (session.profile !== profile) return
+  } else if (!options?.allowUnpersistedSession) {
+    return
+  }
   for (const path of new Set(attachmentPaths(input))) {
     const actual = await uploadedFileRealPath(path, profile)
     if (actual) sessionUploadsStore.record(sessionId, profile, resolve(path), actual)

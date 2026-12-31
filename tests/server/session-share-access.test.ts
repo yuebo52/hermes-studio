@@ -415,6 +415,30 @@ describe('existing APIs with session share credentials', () => {
     expect((await request(share.token, url)).status).toBe(403)
   })
 
+  it('records attachments for unpersisted sessions only when explicitly allowed, never for mismatched profiles', async () => {
+    const { recordSessionUploadAttachments } = await import('../../packages/server/src/modules/studio/services/files/session-uploads')
+    const store = (await import('../../packages/server/src/modules/studio/repositories/session-uploads-store')).sessionUploadsStore
+    await mkdir(join(root, 'uploads'))
+    const filePath = join(root, 'uploads', 'a'.repeat(24) + '.txt')
+    await writeFile(filePath, 'draft attachment')
+
+    // Default call still refuses unpersisted sessions.
+    await recordSessionUploadAttachments('unpersisted-draft', 'default', [{ type: 'file', path: filePath }])
+    expect(store.find('unpersisted-draft', 'default', filePath)).toBeUndefined()
+
+    // Explicit opt-in records upload provenance for the authenticated new session.
+    await recordSessionUploadAttachments('unpersisted-draft', 'default', [{ type: 'file', path: filePath }], {
+      allowUnpersistedSession: true,
+    })
+    expect(store.find('unpersisted-draft', 'default', filePath)).toBe(await realpath(filePath))
+
+    // Even with opt-in, an existing session from another profile must still be rejected.
+    await recordSessionUploadAttachments('s1', 'another-profile', [{ type: 'file', path: filePath }], {
+      allowUnpersistedSession: true,
+    })
+    expect(store.find('s1', 'another-profile', filePath)).toBeUndefined()
+  })
+
   it('serves session attachments without a workspace, but does not grant download by enabling upload', async () => {
     const { updateSession, addMessage } = await import('../../packages/server/src/modules/studio/repositories/session-store')
     updateSession('s1', { workspace: null })

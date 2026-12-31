@@ -1168,4 +1168,48 @@ describe('session upload provenance at the socket boundary', () => {
     else expect(recordSessionUploadAttachmentsMock).toHaveBeenCalledWith('session-1', 'default', input)
     expect((server as any).sessionMap.get('session-1').queue).toHaveLength(1)
   })
+
+  it('allows file-only uploads on an unpersisted new session for an authenticated host', async () => {
+    recordSessionUploadAttachmentsMock.mockClear()
+    handleBridgeRunMock.mockClear()
+    getSessionMock.mockImplementation((sessionId?: string) => (sessionId === 'new-session' ? undefined : {
+      id: sessionId,
+      profile: 'default',
+      source: 'cli',
+      model: 'gpt-test',
+      provider: 'openai',
+    }))
+    const { ChatRunSocket } = await import('../../packages/server/src/modules/studio/sockets/chat-run')
+    const { handlers, io, socket } = makeServerHarness()
+    const server = new ChatRunSocket(io as any)
+    ;(server as any).onConnection(socket)
+    const input = [{ type: 'file', path: '/uploads/attachment.txt', name: 'attachment.txt' }]
+    await handlers.get('run')!({ session_id: 'new-session', input })
+    expect(socket.emit).not.toHaveBeenCalledWith('run.failed', expect.objectContaining({ error: 'Session not found' }))
+    expect(recordSessionUploadAttachmentsMock).toHaveBeenCalledWith(
+      'new-session',
+      'default',
+      input,
+      { allowUnpersistedSession: true },
+    )
+    expect(handleBridgeRunMock).toHaveBeenCalled()
+  })
+
+  it('still blocks file uploads when an existing session belongs to another profile', async () => {
+    recordSessionUploadAttachmentsMock.mockClear()
+    getSessionMock.mockImplementation((sessionId?: string) => (sessionId === 'other-profile-session'
+      ? { id: sessionId, profile: 'work', source: 'cli', model: 'gpt-test', provider: 'openai' }
+      : undefined))
+    const { ChatRunSocket } = await import('../../packages/server/src/modules/studio/sockets/chat-run')
+    const { handlers, io, socket } = makeServerHarness()
+    const server = new ChatRunSocket(io as any)
+    ;(server as any).onConnection(socket)
+    const input = [{ type: 'file', path: '/uploads/attachment.txt', name: 'attachment.txt' }]
+    await handlers.get('run')!({ session_id: 'other-profile-session', input })
+    expect(recordSessionUploadAttachmentsMock).not.toHaveBeenCalled()
+    expect(socket.emit).toHaveBeenCalledWith('run.failed', expect.objectContaining({
+      session_id: 'other-profile-session',
+      error: expect.stringContaining('not available'),
+    }))
+  })
 })

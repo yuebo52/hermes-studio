@@ -901,8 +901,13 @@ export class ChatRunSocket {
       try {
         runProfile = resolveRunProfile(data.session_id, data.profile)
         if (!shared && data.session_id && Array.isArray(data.input)) {
-          requireSocketSessionAccess(data.session_id)
-          await recordSessionUploadAttachments(data.session_id, runProfile, data.input)
+          const existingSession = getSession(data.session_id)
+          if (existingSession) {
+            requireSocketSessionAccess(data.session_id)
+            await recordSessionUploadAttachments(data.session_id, runProfile, data.input)
+          } else {
+            await recordSessionUploadAttachments(data.session_id, runProfile, data.input, { allowUnpersistedSession: true })
+          }
         }
       } catch (err) {
         const payload = {
