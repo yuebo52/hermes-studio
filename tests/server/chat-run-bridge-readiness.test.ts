@@ -1212,4 +1212,37 @@ describe('session upload provenance at the socket boundary', () => {
       error: expect.stringContaining('not available'),
     }))
   })
+
+  it('serializes concurrent run ingress so the second message queues instead of starting twice', async () => {
+    let releaseFirstUpload!: () => void
+    const firstUploadGate = new Promise<void>(resolve => { releaseFirstUpload = resolve })
+    let uploadCalls = 0
+    recordSessionUploadAttachmentsMock.mockReset().mockImplementation(async () => {
+      uploadCalls++
+      if (uploadCalls === 1) await firstUploadGate
+    })
+    handleBridgeRunMock.mockReset().mockResolvedValue(undefined)
+    getSessionMock.mockImplementation((sessionId?: string) => sessionId
+      ? { id: sessionId, profile: 'default', source: 'cli', model: 'gpt-test', provider: 'openai' }
+      : undefined)
+
+    const { ChatRunSocket } = await import('../../packages/server/src/modules/studio/sockets/chat-run')
+    const { handlers, io, socket } = makeServerHarness()
+    const server = new ChatRunSocket(io as any)
+    ;(server as any).onConnection(socket)
+    const runHandler = handlers.get('run')!
+
+    const input1 = [{ type: 'file', path: '/uploads/a.txt', name: 'a.txt' }]
+    const input2 = [{ type: 'file', path: '/uploads/b.txt', name: 'b.txt' }]
+
+    const p1 = runHandler({ session_id: 'session-race', input: input1 })
+    const p2 = runHandler({ session_id: 'session-race', input: input2 })
+    // Let the first run enter recordSessionUploadAttachments while the second waits on the ingress lock.
+    await Promise.resolve()
+    releaseFirstUpload()
+    await Promise.all([p1, p2])
+
+    expect(handleBridgeRunMock).toHaveBeenCalledTimes(1)
+    expect((server as any).sessionMap.get('session-race').queue).toHaveLength(1)
+  })
 })

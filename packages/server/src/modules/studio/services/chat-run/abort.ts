@@ -142,6 +142,7 @@ export async function handleAbort(
 
   if (shouldAbortThroughBridge) {
     let interruptResult: any = null
+    let interruptFailed = false
     try {
       interruptResult = await bridge.interrupt(sessionId, 'Aborted by user', activeState.profile)
       const interruptedDelegationIds = Array.isArray(interruptResult?.background_delegation_ids)
@@ -167,6 +168,10 @@ export async function handleAbort(
         emitToSession(nsp, socket, sessionId, 'subagent.complete', task)
       }
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (!/unknown session/i.test(message)) {
+        interruptFailed = true
+      }
       logger.warn(err, '[chat-run-socket][abort] failed to interrupt CLI bridge for session %s', sessionId)
     }
     try {
@@ -175,7 +180,7 @@ export async function handleAbort(
     } catch (err) {
       logger.debug(err, '[chat-run-socket][abort] goal pause-on-interrupt skipped for session %s', sessionId)
     }
-    if (interruptResult?.synced === false) {
+    if (interruptFailed || interruptResult?.synced === false) {
       replaceState(sessionMap, sessionId, 'abort.timeout', {
         event: 'abort.timeout',
         run_id: runId,
@@ -188,7 +193,7 @@ export async function handleAbort(
         synced: false,
         message: ABORT_BRIDGE_SYNC_TIMEOUT_MESSAGE,
       })
-      logger.warn({ sessionId, runId }, '[chat-run-socket][abort] CLI bridge interrupt did not sync before timeout')
+      logger.warn({ sessionId, runId, interruptFailed }, '[chat-run-socket][abort] CLI bridge interrupt did not sync before timeout')
       try {
         await bridge.destroy?.(sessionId, activeState.profile)
       } catch (err) {

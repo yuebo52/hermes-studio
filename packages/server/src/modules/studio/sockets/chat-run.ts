@@ -423,6 +423,7 @@ export class ChatRunSocket {
     if (event === 'clarify.resolved') this.clearClarifyEventState(sessionId, String(payload.clarify_id))
   })
   private bridgeResumePolls = new Set<string>()
+  private readonly runIngressChains = new Map<string, Promise<void>>()
   private readonly runWaiters = new Map<string, Set<(event: string, payload: any) => void>>()
   private readonly pendingMobileLocations = new Map<string, PendingMobileLocationRequest>()
   private readonly mobileRunTargets = new Map<string, MobileDeviceTarget>()
@@ -438,6 +439,24 @@ export class ChatRunSocket {
 
   constructor(io: Server) {
     this.nsp = io.of('/chat-run')
+  }
+
+  private async withRunIngressLock<T>(sessionId: string | undefined, fn: () => Promise<T>): Promise<T> {
+    if (!sessionId) return fn()
+    const previous = this.runIngressChains.get(sessionId) || Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>(resolve => { release = resolve })
+    const tail = previous.then(() => current, () => current)
+    this.runIngressChains.set(sessionId, tail)
+    await previous.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.runIngressChains.get(sessionId) === tail) {
+        this.runIngressChains.delete(sessionId)
+      }
+    }
   }
 
   getLiveActivityPlans() {
@@ -896,153 +915,160 @@ export class ChatRunSocket {
     }) => {
       const pushSnapshot = data.push_snapshot
       delete data.push_snapshot
-      let pushTargetId: string | undefined
-      let runProfile: string
-      try {
-        runProfile = resolveRunProfile(data.session_id, data.profile)
-        if (!shared && data.session_id && Array.isArray(data.input)) {
-          const existingSession = getSession(data.session_id)
-          if (existingSession) {
-            requireSocketSessionAccess(data.session_id)
-            await recordSessionUploadAttachments(data.session_id, runProfile, data.input)
-          } else {
-            await recordSessionUploadAttachments(data.session_id, runProfile, data.input, { allowUnpersistedSession: true })
+      const ingress = await this.withRunIngressLock(data.session_id, async (): Promise<
+        { proceed: false } | { proceed: true; runProfile: string; pushTargetId?: string }
+      > => {
+        let pushTargetId: string | undefined
+        let runProfile: string
+        try {
+          runProfile = resolveRunProfile(data.session_id, data.profile)
+          if (!shared && data.session_id && Array.isArray(data.input)) {
+            const existingSession = getSession(data.session_id)
+            if (existingSession) {
+              requireSocketSessionAccess(data.session_id)
+              await recordSessionUploadAttachments(data.session_id, runProfile, data.input)
+            } else {
+              await recordSessionUploadAttachments(data.session_id, runProfile, data.input, { allowUnpersistedSession: true })
+            }
           }
+        } catch (err) {
+          const payload = {
+            event: 'run.failed',
+            session_id: data.session_id,
+            queue_id: data.queue_id,
+            error: err instanceof Error ? err.message : String(err),
+          }
+          socket.emit('run.failed', payload)
+          return { proceed: false }
         }
-      } catch (err) {
-        const payload = {
-          event: 'run.failed',
-          session_id: data.session_id,
-          queue_id: data.queue_id,
-          error: err instanceof Error ? err.message : String(err),
+        if (data.category_id !== undefined) {
+          data.category_id = resolveSessionCategoryId(data.category_id)
         }
-        socket.emit('run.failed', payload)
-        return
-      }
-      if (data.category_id !== undefined) {
-        data.category_id = resolveSessionCategoryId(data.category_id)
-      }
-      if (data.session_id) {
-        const state = getOrCreateSession(this.sessionMap, data.session_id)
-        const source = resolveRunSource(data.source, data.session_id)
-        const command = parseSessionCommand(data.input)
-        if (command && (isBridgeRunSource(source) || command.name === 'branch')) {
+        if (data.session_id) {
+          const state = getOrCreateSession(this.sessionMap, data.session_id)
+          const source = resolveRunSource(data.source, data.session_id)
+          const command = parseSessionCommand(data.input)
+          if (command && (isBridgeRunSource(source) || command.name === 'branch')) {
+            try {
+              const handled = await handleSessionCommand(data.session_id, command, {
+                nsp: this.nsp,
+                socket,
+                sessionMap: this.sessionMap,
+                bridge: this.bridge,
+                profile: runProfile,
+                model: data.model,
+                provider: data.provider,
+                model_groups: data.model_groups,
+                instructions: data.instructions,
+                queueId: data.queue_id,
+                runQueuedItem: this.runQueuedItem.bind(this),
+              })
+              if (handled !== false) return { proceed: false }
+              data.allow_command_passthrough = true
+            } catch (err) {
+              this.emitToSession(socket, data.session_id, 'session.command', {
+                event: 'session.command',
+                command: command.rawName,
+                ok: false,
+                action: 'error',
+                message: err instanceof Error ? err.message : String(err),
+              })
+            }
+            return { proceed: false }
+          }
+          if (isCodingAgentExecution(source, data)) {
+            if (typeof data.input === 'string') {
+              const codingAgentCommand = parseCodingAgentSessionCommand(data.input)
+              if (codingAgentCommand) {
+                await handleCodingAgentSessionCommand(this.nsp, socket, data, codingAgentCommand, runProfile, this.sessionMap)
+                return { proceed: false }
+              }
+            }
+          }
           try {
-            const handled = await handleSessionCommand(data.session_id, command, {
-              nsp: this.nsp,
-              socket,
-              sessionMap: this.sessionMap,
-              bridge: this.bridge,
-              profile: runProfile,
+            const actor = shared ? null : await authenticatedPushActor(socket.handshake.auth?.token)
+            if (actor) {
+              const target = bindRunPushTarget({ kind: 'chat', profile: runProfile, runId: randomUUID() }, data.session_id, actor, {
+                ciphertext: prepareRunPushSnapshot(actor, pushSnapshot),
+                platform: String((pushSnapshot as any)?.platform || 'unknown'),
+              })
+              pushTargetId = target.id
+              socket.emit('run.push.bound', { session_id: data.session_id, queue_id: data.queue_id, run_id: target.run_id })
+            }
+          } catch {
+            socket.emit('run.failed', { session_id: data.session_id, queue_id: data.queue_id, error: 'Run device binding failed' })
+            return { proceed: false }
+          }
+          if (state.isWorking) {
+            const queueId = data.queue_id || `queue_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+            state.queue.push({
+              queue_id: queueId,
+              input: data.input,
+              displayInput: data.display_input,
+              displayRole: data.display_role,
+              storageMessage: data.storage_message,
               model: data.model,
               provider: data.provider,
               model_groups: data.model_groups,
               instructions: data.instructions,
-              queueId: data.queue_id,
-              runQueuedItem: this.runQueuedItem.bind(this),
+              groupSystemPrompt: data.group_system_prompt,
+              groupRoomId: data.group_room_id,
+              groupAgentId: data.group_agent_id,
+              workflowId: data.workflow_id,
+              workflowNodeId: data.workflow_node_id,
+              profile: runProfile,
+              workspace: data.workspace,
+              source,
+              sessionSource: data.session_source,
+              codingAgentId: data.coding_agent_id,
+              agentId: data.agent_id,
+              mode: data.mode,
+              baseUrl: data.baseUrl,
+              base_url: data.base_url,
+              apiKey: data.apiKey,
+              api_key: data.api_key,
+              apiMode: data.apiMode,
+              api_mode: data.api_mode,
+              mcpServers: data.mcpServers,
+              mcp_servers: data.mcp_servers,
+              commandPassthrough: data.allow_command_passthrough,
+              reasoningEffort: data.reasoning_effort,
+              originSocketId: socket.id,
+              authorize: shared ? async () => { await refreshSessionShare(shared, 'input', data.session_id) } : undefined,
+              pushTargetId,
             })
-            if (handled !== false) return
-            data.allow_command_passthrough = true
-          } catch (err) {
-            this.emitToSession(socket, data.session_id, 'session.command', {
-              event: 'session.command',
-              command: command.rawName,
-              ok: false,
-              action: 'error',
-              message: err instanceof Error ? err.message : String(err),
-            })
-          }
-          return
-        }
-        if (isCodingAgentExecution(source, data)) {
-          if (typeof data.input === 'string') {
-            const codingAgentCommand = parseCodingAgentSessionCommand(data.input)
-            if (codingAgentCommand) {
-              await handleCodingAgentSessionCommand(this.nsp, socket, data, codingAgentCommand, runProfile, this.sessionMap)
-              return
+            const queuedPayload = {
+              event: 'run.queued',
+              session_id: data.session_id,
+              queue_id: queueId,
+              queue_length: state.queue.length,
+              queued_messages: this.serializeQueuedMessages(state.queue),
             }
-          }
-        }
-        try {
-          const actor = shared ? null : await authenticatedPushActor(socket.handshake.auth?.token)
-          if (actor) {
-            const target = bindRunPushTarget({ kind: 'chat', profile: runProfile, runId: randomUUID() }, data.session_id, actor, {
-              ciphertext: prepareRunPushSnapshot(actor, pushSnapshot),
-              platform: String((pushSnapshot as any)?.platform || 'unknown'),
+            observeChatRunWebhookEvent({
+              event: 'run.queued',
+              sessionId: data.session_id,
+              profile: runProfile,
+              source,
+              agent: webhookAgentForRun(data),
+              payload: queuedPayload,
+              roomId: data.group_room_id,
+              workflowId: data.workflow_id,
+              workflowNodeId: data.workflow_node_id,
             })
-            pushTargetId = target.id
-            socket.emit('run.push.bound', { session_id: data.session_id, queue_id: data.queue_id, run_id: target.run_id })
+            this.nsp.to(`session:${data.session_id}`).emit('run.queued', queuedPayload)
+            logger.info('[chat-run-socket] queued run for session %s (queue: %d)', data.session_id, state.queue.length)
+            return { proceed: false }
           }
-        } catch {
-          socket.emit('run.failed', { session_id: data.session_id, queue_id: data.queue_id, error: 'Run device binding failed' })
-          return
+          state.events = []
+          state.isWorking = !isCodingAgentExecution(source, data)
+          state.runStartedAt = Date.now()
+          state.profile = runProfile
+          state.source = source
         }
-        if (state.isWorking) {
-          const queueId = data.queue_id || `queue_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
-          state.queue.push({
-            queue_id: queueId,
-            input: data.input,
-            displayInput: data.display_input,
-            displayRole: data.display_role,
-            storageMessage: data.storage_message,
-            model: data.model,
-            provider: data.provider,
-            model_groups: data.model_groups,
-            instructions: data.instructions,
-            groupSystemPrompt: data.group_system_prompt,
-            groupRoomId: data.group_room_id,
-            groupAgentId: data.group_agent_id,
-            workflowId: data.workflow_id,
-            workflowNodeId: data.workflow_node_id,
-            profile: runProfile,
-            workspace: data.workspace,
-            source,
-            sessionSource: data.session_source,
-            codingAgentId: data.coding_agent_id,
-            agentId: data.agent_id,
-            mode: data.mode,
-            baseUrl: data.baseUrl,
-            base_url: data.base_url,
-            apiKey: data.apiKey,
-            api_key: data.api_key,
-            apiMode: data.apiMode,
-            api_mode: data.api_mode,
-            mcpServers: data.mcpServers,
-            mcp_servers: data.mcp_servers,
-            commandPassthrough: data.allow_command_passthrough,
-            reasoningEffort: data.reasoning_effort,
-            originSocketId: socket.id,
-            authorize: shared ? async () => { await refreshSessionShare(shared, 'input', data.session_id) } : undefined,
-            pushTargetId,
-          })
-          const queuedPayload = {
-            event: 'run.queued',
-            session_id: data.session_id,
-            queue_id: queueId,
-            queue_length: state.queue.length,
-            queued_messages: this.serializeQueuedMessages(state.queue),
-          }
-          observeChatRunWebhookEvent({
-            event: 'run.queued',
-            sessionId: data.session_id,
-            profile: runProfile,
-            source,
-            agent: webhookAgentForRun(data),
-            payload: queuedPayload,
-            roomId: data.group_room_id,
-            workflowId: data.workflow_id,
-            workflowNodeId: data.workflow_node_id,
-          })
-          this.nsp.to(`session:${data.session_id}`).emit('run.queued', queuedPayload)
-          logger.info('[chat-run-socket] queued run for session %s (queue: %d)', data.session_id, state.queue.length)
-          return
-        }
-        state.events = []
-        state.isWorking = !isCodingAgentExecution(source, data)
-        state.runStartedAt = Date.now()
-        state.profile = runProfile
-        state.source = source
-      }
+        return { proceed: true, runProfile, pushTargetId }
+      })
+      if (!ingress.proceed) return
+      const { runProfile, pushTargetId } = ingress
       try {
         await this.handleRun(socket, data, runProfile, false, undefined, pushTargetId)
       } catch (err) {

@@ -63,6 +63,11 @@ const BRIDGE_GOAL_EVALUATE_TIMEOUT_MS = 120_000
 
 type BridgeRunSource = Extract<ChatRunSource, 'cli' | 'global_agent' | 'workflow' | 'group_chat'>
 
+function isBridgeSessionAlreadyRunningError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return /session\s+\S+\s+is already running/i.test(message)
+}
+
 function normalizeBridgeRunSource(source?: string | null, sessionSource?: string | null): BridgeRunSource {
   if (sessionSource === 'global_agent' || source === 'global_agent') return 'global_agent'
   if (sessionSource === 'group_chat' || source === 'group_chat') return 'group_chat'
@@ -793,7 +798,7 @@ export async function handleBridgeRun(
       hasInstructions: Boolean(fullInstructions),
       multimodalInput: isContentBlockArray(input),
     }, '[chat-run-socket] starting CLI bridge run')
-    const started = await bridge.chat(
+    const startBridgeChat = () => bridge.chat(
       session_id,
       bridgeInput as AgentBridgeMessage,
       bridgeHistory,
@@ -813,6 +818,81 @@ export async function handleBridgeRun(
           : {}),
       },
     )
+    let started: Awaited<ReturnType<typeof startBridgeChat>>
+    try {
+      started = await startBridgeChat()
+    } catch (startErr) {
+      if (!isBridgeSessionAlreadyRunningError(startErr)) throw startErr
+      const bridgeStatus = typeof bridge.statusIfLoaded === 'function'
+        ? await bridge.statusIfLoaded(session_id, profile, { timeoutMs: 2000 }).catch(() => null) as Record<string, unknown> | null
+        : null
+      if (!bridgeStatus) throw startErr
+      if (bridgeStatus.running !== true) {
+        bridgeLogger.warn({ sessionId: session_id, profile }, '[chat-run-socket] bridge session became idle right after already-running error; retrying start')
+        started = await startBridgeChat()
+      } else {
+        const existingRunId = typeof bridgeStatus.current_run_id === 'string' ? bridgeStatus.current_run_id.trim() : ''
+        if (existingRunId) {
+          bridgeLogger.warn({ sessionId: session_id, profile, existingRunId }, '[chat-run-socket] bridge session already running; reattaching and queueing incoming message')
+          const queueId = data.queue_id || `queue_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+          state.queue = state.queue || []
+          state.queue.push({
+            queue_id: queueId,
+            input,
+            displayInput: shouldPersistUserMessage ? null : displayInput,
+            displayRole: data.display_role,
+            storageMessage: data.storage_message,
+            model: data.model,
+            provider: data.provider,
+            model_groups: data.model_groups,
+            instructions: data.instructions,
+            profile,
+            workspace,
+            source: runSource,
+            reasoningEffort: data.reasoning_effort,
+            originSocketId: socket.id,
+          })
+          emit('run.queued', {
+            event: 'run.queued',
+            session_id,
+            queue_id: queueId,
+            queue_length: state.queue.length,
+            queued_messages: state.queue
+              .filter(item => item.displayInput !== null)
+              .map(item => ({
+                id: item.queue_id,
+                role: item.displayRole || (typeof item.displayInput === 'string' && item.displayInput.trim().startsWith('/') ? 'command' : 'user'),
+                content: contentBlocksToString(item.displayInput ?? item.input),
+                timestamp: Math.floor(Date.now() / 1000),
+                queued: true,
+              })),
+          })
+          state.activeRunMarker = undefined
+          await resumeBridgeRun(
+            nsp,
+            socket,
+            {
+              sessionId: session_id,
+              runId: existingRunId,
+              profile,
+              instructions: fullInstructions,
+              model: resolvedModel,
+              provider: resolvedProvider,
+              workspace,
+              source: runSource,
+              onEvent: data.onEvent,
+            },
+            sessionMap,
+            bridge,
+            dequeueNextQueuedRun,
+          )
+          return
+        }
+        bridgeLogger.warn({ sessionId: session_id, profile }, '[chat-run-socket] bridge session stuck running without run_id; destroying and retrying start')
+        await bridge.destroy?.(session_id, profile).catch(() => {})
+        started = await startBridgeChat()
+      }
+    }
     state.runId = started.run_id
     if (data.background_delegation_id && data.background_claim_id) {
       await bridge.completeBackgroundNotification(

@@ -325,4 +325,69 @@ describe('run chat abort goal handling', () => {
       synced: true,
     }))
   })
+
+  it('destroys the bridge session and reports abort.timeout when bridge.interrupt throws a non-missing error', async () => {
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
+    const { emit, nsp, socket } = makeHarness()
+    const state = {
+      messages: [],
+      isWorking: true,
+      isAborting: false,
+      runId: 'bridge-run-1',
+      profile: 'default',
+      events: [],
+      queue: [],
+      source: 'cli',
+    } as any
+    const sessionMap = new Map([['session-1', state]])
+    const bridge = {
+      interrupt: vi.fn(async () => { throw new Error('IPC timeout') }),
+      goalPause: vi.fn(async () => {}),
+      destroy: vi.fn(async () => ({ destroyed: true })),
+    }
+
+    await handleAbort(nsp as any, socket as any, 'session-1', sessionMap, bridge, vi.fn())
+
+    expect(bridge.destroy).toHaveBeenCalledWith('session-1', 'default')
+    expect(emit).toHaveBeenCalledWith('abort.timeout', expect.objectContaining({
+      session_id: 'session-1',
+      run_id: 'bridge-run-1',
+      synced: false,
+    }))
+    expect(emit).toHaveBeenCalledWith('abort.completed', expect.objectContaining({
+      session_id: 'session-1',
+      synced: false,
+    }))
+    expect(state.isWorking).toBe(false)
+  })
+
+  it('does not emit abort.timeout or destroy when bridge.interrupt reports unknown session', async () => {
+    const { handleAbort } = await import('../../packages/server/src/modules/studio/services/chat-run/abort')
+    const { emit, nsp, socket } = makeHarness()
+    const state = {
+      messages: [],
+      isWorking: true,
+      isAborting: false,
+      runId: 'bridge-run-2',
+      profile: 'default',
+      events: [],
+      queue: [],
+      source: 'cli',
+    } as any
+    const sessionMap = new Map([['session-1', state]])
+    const bridge = {
+      interrupt: vi.fn(async () => { throw new Error('unknown session: session-1') }),
+      goalPause: vi.fn(async () => {}),
+      destroy: vi.fn(async () => ({ destroyed: false })),
+    }
+
+    await handleAbort(nsp as any, socket as any, 'session-1', sessionMap, bridge, vi.fn())
+
+    expect(bridge.destroy).not.toHaveBeenCalled()
+    expect(emit).not.toHaveBeenCalledWith('abort.timeout', expect.anything())
+    expect(emit).toHaveBeenCalledWith('abort.completed', expect.objectContaining({
+      session_id: 'session-1',
+      synced: true,
+    }))
+  })
 })
